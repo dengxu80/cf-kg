@@ -38,11 +38,11 @@ export async function userDetail(user) {
  */
 export async function loginByToken(user) {
   const dateNow = Date.now();
-  const encrypt = cryptoAesEncrypt(
+  const encrypt = await cryptoAesEncrypt(
     { clienttime: Math.floor(dateNow / 1000), token: user.token },
     { key: LOGIN_TOKEN_AES.key, iv: LOGIN_TOKEN_AES.iv }
   );
-  const encryptParams = cryptoAesEncrypt({});
+  const encryptParams = await cryptoAesEncrypt({});
   const pk = cryptoRSAEncrypt({ clienttime_ms: dateNow, key: encryptParams.key });
 
   const dataMap = {
@@ -71,7 +71,7 @@ export async function loginByToken(user) {
   const body = res.body;
   if (body?.status && body.status === 1) {
     if (body?.data?.secu_params) {
-      const getToken = cryptoAesDecrypt(body.data.secu_params, encryptParams.key);
+      const getToken = await cryptoAesDecrypt(body.data.secu_params, encryptParams.key);
       if (typeof getToken === 'object') {
         res.body.data = { ...body.data, ...getToken };
       } else {

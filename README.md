@@ -13,7 +13,9 @@
 
 > 两者**不共享账号数据**：Worker 的账号在你的 KV 里，金币脚本的账号在 `KGGNB` 里。同一个酷狗账号可以两边都加，互不影响（Worker 只做签到，金币脚本只跑金币）。
 >
-> Worker 侧现在支持**两种 VIP**：概念版（听歌 + 广告，`/youth/*`）与酷狗音乐**豪华 VIP**（5 档任务攒 5000 币，`/mstc/musicsymbol/v1`）。两者各自扫码入口、各自账号池、各自 cron，互不影响。
+> Worker 侧现在支持**两种 VIP**：概念版（听歌 + 广告，`/youth/*`）与酷狗音乐**豪华 VIP**（5 档任务攒 5000 币，`/mstc/musicsymbol/v1`），并内置了金币任务（宝箱 / 餐补 / 刷币 / 金币兑豪华 VIP）。两者各自扫码入口、各自账号池，互不影响。
+>
+> Worker 侧全部流程由**队列调度器**（`src/scheduler.js`）推进：每天 3 条定点 cron 只写「计划标记」，真正干活的是每 10 分钟一次、每次最多 **3 个子请求**的 tick，专为 Workers 免费版 10ms CPU 限制设计（见[五、关键实现说明](#五关键实现说明)）。
 
 移植自 [develop202/kgcheckin](https://github.com/develop202/kgcheckin)（Actions 版），API 层参考 [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi)。
 
@@ -52,11 +54,13 @@ Worker 里跑两条互相独立的领取逻辑：
 | 账号池（KV） | `userinfo` / `state` | `userinfo_std` / `state_std` |
 | 自动执行 | 北京时间 **01:10** | 北京时间 **01:20** |
 
-两条线**必须拆成两个 cron**：免费计划每次 cron 调用有 50 个子请求上限，概念版单号约 15 个请求、豪华 VIP 单号约 7 个请求，混在一起跑会超。
-
 没添加「酷狗音乐」专用账号时，豪华 VIP 会自动**回退复用概念版账号池**（同一个酷狗账号的 token 也能读标准版接口），老账号无需重新扫码；想严格隔离时再用酷狗音乐 APP 扫一次即可。
 
-**免费计划限制**（已按此设计）：cron 每次 10ms CPU、50 个子请求、15 分钟墙钟。概念版账号间并发固定 3 路、单账号约 15 个子请求；豪华 VIP 串行执行、单账号约 7 个子请求（5 次提交 + 2 次查询），每档之间随机等待 4~8 秒。两个 cron 各自独立计算预算。
+**免费计划限制**（已按此设计）：每次调用只有 **10ms CPU**、50 个子请求，KV 每天 1000 次写。旧实现把整条流程塞进一次 cron 调用（几十个子请求、20~60ms CPU），有超限风险；现在改成**持久化队列 + 小步推进**：
+
+- 3 条定点 cron（北京 01:10 / 01:20 / 02:40）只写一个计划标记（0 子请求、1 次 KV 写）
+- 1 条每 10 分钟偏移的 tick（`:01/:11/:21/...`）读取队列，**每次最多 3 个子请求**，把概念版签到、豪华 VIP、金币批次 A/B、宝箱、餐补、兑换拆成 1 步 1 个请求跨 tick 续跑
+- 实测（模拟整日）：单账号全天约 **152 个子请求**、单次峰值 3 个、KV 写约 107 次；所有定时任务在北京时间 **09:00 前**跑完，宝箱 50/50、餐补 4/4、豪华 VIP 1 天 + 金币兑 1 天（共 2 天）全部拿满
 
 ## 与原项目的差异
 
@@ -104,7 +108,7 @@ GitHub 页面右上角 **Fork** → Create fork。
 
 [Workers & Pages → Create → Import a repository](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create/import) → 授权并选你 fork 的仓库 → 构建配置保持默认（识别 `wrangler.jsonc`）→ Deploy。
 
-cron（`triggers.crons`）和 `nodejs_compat` 标志都写在 `wrangler.jsonc` 里，**随部署自动生效**。
+cron（`triggers.crons`）写在 `wrangler.jsonc` 里，**随部署自动生效**（已不再需要 `nodejs_compat`）。
 
 **5. 完成**
 
@@ -114,23 +118,22 @@ cron（`triggers.crons`）和 `nodejs_compat` 标志都写在 `wrangler.jsonc` �
 
 ### 方式 B：单文件粘贴
 
-不用 fork、不用命令行。代码已打包成自包含单文件：**[`standalone/index.js`](standalone/index.js)**（含全部源码 + `qrcode` 依赖，约 114 KB，无任何密钥/ID）。
+不用 fork、不用命令行。代码已打包成自包含单文件：**[`standalone/index.js`](standalone/index.js)**（含全部源码 + `qrcode` 依赖，压缩后约 140 KB，无任何密钥/ID）。
 
 **1. 创建 KV**：同方式 A 第 1 步。
 
 **2. 建 Worker**：[Workers & Pages → Create → Start with Hello World](https://dash.cloudflare.com/?to=/:account/workers-and-pages/create) → **Edit code** → 全选删除默认代码，粘贴 `standalone/index.js` 全部内容 → Deploy。
 
-**3. 补 3 项平台配置**（代码写不了，必须面板点）：
+**3. 补 2 项平台配置**（代码写不了，必须面板点）：
 
 | 位置 | 操作 |
 |---|---|
 | Settings → **Bindings & Variables** → Add | KV Namespace，变量名必须是 `KG_KV`，选第 1 步的 namespace |
-| Settings → **Triggers** → Cron Triggers | 填 `10 17 * * *` → Add → Deploy |
-| Settings → **Compatibility Flags** | 添加 `nodejs_compat` → Deploy |
+| Settings → **Triggers** → Cron Triggers | 依次添加 4 条并 Deploy：`10 17 * * *`、`20 17 * * *`、`40 18 * * *`、`1,11,21,31,41,51 * * * *` |
 
 **4. 完成**：打开 `/login` 扫码。
 
-> 缺任一项的表现：缺 KV → 页面 500 / 签到不存数据；缺 cron → 不会自动签到；缺 `nodejs_compat` → `/probe` 报错、签到加密失败。
+> 缺任一项的表现：缺 KV → 页面 500 / 签到不存数据；缺 cron → 不会自动签到（4 条都要加，最后一条是每 10 分钟推进队列的 tick）；不需要 `nodejs_compat` 兼容标志。
 >
 > 缺点：上游更新后需重新复制粘贴。想长期用请选 A 或 C。
 
@@ -162,12 +165,16 @@ npx wrangler deploy --dry-run --outdir standalone
 
 ```jsonc
 // wrangler.jsonc
-"crons": ["10 17 * * *", "20 17 * * *", "40 18 * * *", "*/10 * * * *"]
-// 10 17  = 北京 01:10 → 概念版签到
-// 20 17  = 北京 01:20 → 豪华 VIP 5 档 + 金币批次 A
-// 40 18  = 北京 02:40 → 金币批次 B + 兑换
-// */10   = 每 10 分钟 → 宝箱 1105 + 餐补 1108（到点才领）
+"crons": ["10 17 * * *", "20 17 * * *", "40 18 * * *", "1,11,21,31,41,51 * * * *"]
+// 10 17              = 北京 01:10 → 写「概念版签到」计划标记（0 子请求）
+// 20 17              = 北京 01:20 → 写「豪华 VIP + 金币批次 A」计划标记（0 子请求）
+// 40 18              = 北京 02:40 → 写「金币批次 B」计划标记（0 子请求）
+// 1,11,21,31,41,51   = 每小时 :01/:11/.../:51（避开定点 cron）→ 推进队列，每次 ≤3 子请求
 ```
+
+> 为什么偏移到 `:01`：定点 cron 在整 10 分写标记，tick 在 `:11` 读到后立刻开跑，避免同一分钟互相抢跑。
+>
+> 实际完成时间取决于队列长度：单账号约 09:00 前全部跑完；2 个账号约 17:00 前；3 个账号接近 144 次 tick × 3 = 432 个子请求的日上限，不保证跑满。
 
 改完重新部署生效。`npx wrangler triggers deploy` 可查看当前远端 cron。
 
@@ -175,9 +182,9 @@ npx wrangler deploy --dry-run --outdir standalone
 
 1. 打开 `/login`，页面有**两张二维码卡片**：概念版卡片用**酷狗概念版 APP** 扫，酷狗音乐卡片用**酷狗音乐 APP** 扫，二维码有效期 2 分钟
 2. 扫码成功后 token 自动存入对应账号池，跳到状态页
-3. 状态页分「概念版」「豪华 VIP」两个板块；两个「立即领取」按钮各自触发并实时滚动日志
-4. 每天 01:10 领概念 VIP、01:20 领豪华 VIP；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号
-5. 状态页「金币任务」面板展示今日收益、账户余额、今日兑换天数、宝箱/餐补次数；每天 02:40 批量刷币后自动兑换 2 天豪华 VIP
+3. 状态页分「概念版」「豪华 VIP」两个板块；两个「立即领取」按钮会把任务加入队列并**立刻推进最多 3 个子请求**（流式返回日志），剩余步骤由每 10 分钟一次的 tick 自动续跑，稍后刷新页面即可看到结果
+4. 每天 01:10 起领概念 VIP、01:20 起领豪华 VIP（分多个 tick 完成）；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号
+5. 状态页「金币任务」面板展示今日收益、账户余额、今日兑换天数、宝箱/餐补次数；02:40 起批量刷币，余额够了自动兑换（SVIP 任务换 1 天 + 金币兑 1 天，共 2 天豪华 VIP）
 6. 「账号管理」按板块分开展示（昵称脱敏），删除后 token 立即从对应 KV 移除
 
 ### 接口
@@ -188,13 +195,13 @@ npx wrangler deploy --dry-run --outdir standalone
 | `/login` | GET | 双扫码登录页 |
 | `/api/qr?type=concept\|std` | POST | 生成二维码，返回 `{key, svg, type}` |
 | `/api/qr/status?key=&type=` | GET | 轮询扫码状态（0 过期 / 1 未扫 / 2 待确认 / 4 成功） |
-| `/api/checkin?type=concept\|std` | POST | 手动签到 / 领取，流式返回日志 |
+| `/api/checkin?type=concept\|std` | POST | 手动签到 / 领取：加入队列并立刻推进 ≤3 个子请求，流式返回日志；剩余步骤由定时 tick 续跑 |
 | `/api/state?type=concept\|std` | GET | 最近一次执行结果 JSON |
 | `/api/accounts?type=concept\|std` | GET | 账号列表（脱敏，不含 token） |
 | `/api/accounts?type=concept\|std` | DELETE | 删除账号，body `{"id": "<列表返回的 id>"}` |
 | `/api/svip/status` | GET | 只读查询豪华 VIP 进度（不产生领取动作） |
 | `/api/coin/status` | GET | 只读查询金币余额、今日收益、兑换天数 |
-| `/probe` | GET | `node:crypto` 可用性探针（md5 / aes / rsa） |
+| `/probe` | GET | 加密自检探针（纯 JS MD5 / WebCrypto AES / BigInt RSA，与 Node.js 逐字节一致） |
 
 > `type` 省略时默认 `concept`。二维码记录里会写入归属类型，用错 APP 扫另一张卡会提示「类型不匹配」，避免串号。
 
@@ -333,17 +340,20 @@ python scripts/kglogin.py --remark 小号  # 自定义备注
 
 ```text
 src/
-├── index.js            # 入口：HTTP 路由 + scheduled（双 cron 分流）
-├── checkin.js          # 概念版签到（验 token → 周日刷新 → 听歌 → 8×广告 → 查到期）
-├── svip.js             # 豪华 VIP 编排（查进度 → 5 档提交 → 复查 → 兑换 → 拿订单号）
+├── index.js            # 入口：HTTP 路由 + scheduled（3 条定点 cron 写标记 / tick 推进队列）
+├── scheduler.js        # 队列调度器：计划标记、可暂停状态机（概念版/豪华 VIP）、每 10 分钟 tick（≤3 子请求）
+├── coin.js             # 金币编排：批次 A/B 刷币、宝箱/餐补（到点直领）、金币兑换（可跨 tick 续跑）
+├── checkin.js          # 概念版签到原始整轮实现（保留参考，Worker 实际走 scheduler 状态机）
+├── svip.js             # 豪华 VIP 只读查询 svipQuery（/api/svip/status 用）
 ├── store.js            # KV 读写（concept / std 两套账号池）
 ├── pages.js            # 状态页（双板块）+ 扫码登录页（双卡片）
 ├── qr-render.js        # 二维码 → SVG
 └── kugou/
     ├── config.js       # 平台参数（appid / 签名盐 / RSA 公钥 / AES key）
-    ├── crypto.js       # md5 / aes-256-cbc / rsa-no-padding（node:crypto）
+    ├── crypto.js       # 纯 JS MD5 + WebCrypto AES-256-CBC + BigInt RSA（无 node:crypto）
     ├── helper.js       # web / android 签名算法
     ├── svip.js         # 豪华 VIP 接口（task/info、gift/detail、task/submit、gift/excharge）
+    ├── coin.js         # 金币任务接口（task/submit、signon、task/info、user/info、lottery/exchange）
     ├── request.js      # fetch 请求层（签名、默认参数、错误语义）
     └── endpoints.js    # 酷狗接口封装
 standalone/
@@ -361,9 +371,33 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 
 # 五、关键实现说明
 
-### `node:crypto` 依赖
+### 加密实现（不再依赖 `node:crypto`）
 
-加密依赖 `nodejs_compat` 提供的 `node:crypto`。`/probe` 会校验 md5 / aes / rsa 三项输出与 Node.js 一致，部署后先访问它确认运行时正常。
+`src/kugou/crypto.js` 已改为零依赖实现，**不需要 `nodejs_compat`**，冷启动也不再加载 node 兼容层：
+
+| 算法 | 实现 | 说明 |
+|---|---|---|
+| MD5 | 纯 JS（RFC 1321） | 用于签名 / `ticket` / 设备指纹，输出与 Node `createHash('md5')` 逐字节一致 |
+| AES-256-CBC | WebCrypto `crypto.subtle`（PKCS#7） | 只用于周日刷新 token 的 `login_by_token`，输出与 Node `createCipheriv` 一致 |
+| RSA（NO_PADDING） | BigInt 原始模幂 | 用于 `user/detail`、`login/token`，右补零到 128 字节后加密，与 Node `publicEncrypt(RSA_NO_PADDING)` 一致 |
+
+`/probe` 会校验 md5 / aes / rsa 三项，部署后先访问它确认运行时正常。
+
+### 队列调度器（`src/scheduler.js`）
+
+旧实现每条 cron 一次跑完整条流程（概念版 11+ 请求、豪华 VIP 12+ 请求、金币 A/B 各 30+ 请求、宝箱+餐补每 10 分钟 2~4 请求），单次调用 CPU 实测 20~63ms，超出免费版 10ms 上限。现在：
+
+- **计划标记**：`markPlan` 只往 KV 写 `plan_concept` / `plan_svip` / `plan_coinb`（各 1 次写、0 子请求）；手动触发写 `plan_manual`（带序号）
+- **tick**：每 10 分钟读 `queue`，先处理到期的常驻任务（宝箱 → 餐补 → 兑换），再推进后台任务（概念版 / 豪华 VIP 各 1 步；金币批次吃掉剩余预算），**总子请求数硬上限 3**
+- **可暂停状态机**：
+  - 概念版：`detail → refresh(仅周日) → listen → ad×8 → vipdetail`，每步 1 个请求，进度存 `queue.jobs[].cur`
+  - 豪华 VIP：`info → detail → submit×5 → detail2 → exchange → confirm`，同样每步 1 个请求
+  - 金币批次：复用 `runCoinFarm`，进度本来就在 `coin_state` 里（`counts` / `dead` / `signonTried` / `fails`），预算用完自然停、下一 tick 接着跑
+  - 宝箱 1105：服务端返回 `next_award_time` 后直接排点 `submit`（到点 1 个请求领一次），不再每次查 info；允许比冷却时间早 20 秒提交（与旧实现 `now + 20 >= next` 对齐），避免固定 :01 的 tick 差几秒错过整轮
+  - 餐补 1108：每小时查一次 info，发现 `state=0` 的时段就提交；预算不够时把目标记进 `pendingMealId` 下一 tick 直接提交
+  - 兑换：`need` 标记 + 余额增量触发（`上次余额 + 今日新增金币 ≥ 下一个礼品价`），余额查询 / 礼品详情 / 兑换每步 1 个请求，跨 tick 续跑；**豪华 VIP 流程未结束时不会抢先兑 3518**
+- **防重复**：`queue.plans` 记录当天已应用的标记；`queue.svip.results` / `queue.concept.results` 记录当天结果；手动触发的任务在队列中已存在时不会重复入队，而是由本次调用优先推进
+- **手动触发**：跳过常驻任务，把本次 ≤3 个子请求全部给手动任务（概念版最多连推 3 步；豪华 VIP 推进 1 步后剩余预算给金币批次 A），其余步骤由后续 tick 续跑
 
 ### 平台参数（`src/kugou/config.js` / `scripts/kgcoin.py` 已对齐）
 
@@ -392,7 +426,7 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 | `POST /task/submit` | 完成一档，`show_coins=1000`，带 `ticket` | android 盐 |
 | `POST /gift/excharge` | 用攒够的币兑换 1 天豪华 VIP | web 盐 |
 
-- 5 档 × 1000 币 = 5000 币换 1 天；每档之间随机等 4~8 秒，兑换前再等 2.5~7 秒
+- 5 档 × 1000 币 = 5000 币换 1 天；每步之间不再 sleep，而是由每 10 分钟的 tick 隔开（1 步 = 1 个子请求）
 - 设备参数与插件一致：`uuid=userid`、`mid=十进制(md5(userid))`、`dfid=-`，`task/submit` 的 `ticket = md5(userid + 2238 + 秒 + "t6us8yan^mEtWj7P")`
 - `61016` = 今日已领（按「已领取过」处理，不报错）
 - `11005` = 无领取资格；`11002` = token 失效，会自动走 `/v5/login_by_token` 刷新一次并写回 KV
@@ -418,13 +452,20 @@ Worker 内置版金币任务，和豪华 VIP 共用网关与签名（`request()`
 - 兑换阶梯：`3518`（5000 币/天）→ `3422`（10000）→ `3458`（10000）→ `3408`（10000），每天兑满 2 天即止，`61016` 顺延下一个礼品
 - 进度存 KV `coin_state` / `coin_state_std`，跨天自动重置；每日约 2 万币，兑换后余币留存
 
-### 免费计划子请求预算
+### 免费计划额度（实测/模拟数据）
 
-- 概念版：单账号约 15 个子请求（验 token 1 + 听歌 1 + 广告 8 + VIP 查询 1 + 杂项），并发固定 3 路
-- 豪华 VIP：单账号约 8 个子请求（task/info 1 + gift/detail 1 + submit ≤5 + exchange 1）
-- 金币任务：与豪华 VIP 同一轮时共享预算（`46 - 9×账号数`），刷币预留 8 个给兑换；批次 B / 宝箱单独一轮，各自不超过 50 次上限
+| 项目 | 免费版上限 | 本 Worker 用量（单账号） |
+|---|---|---|
+| 每次调用 CPU | 10ms | tick 单次 JS 执行 ≤3 个子请求（Node 模拟峰值 ~2.5ms，稳态 0.1~0.4ms） |
+| 每次调用子请求 | 50 | **硬上限 3**（全天峰值 = 3） |
+| 每天子请求 | 不限（按调用计） | 约 152 个（144 次 tick） |
+| KV 写 | 1000/天 | 约 107 次/天（queue 1 次 + 金币状态按需 1 次 + 3 个计划标记） |
+| KV 读 | 100k/天 | 约 1150 次/天 |
+| cron 条数 | 5 条/账号 | 4 条（3 条定点 + 1 条 tick） |
 
-四条 cron 各自独立，账号多时按顺序执行，预算用尽会提前收工并写回 KV，下一轮继续。
+- 单账号：全天任务约 09:00 前全部完成（概念版 11 步、豪华 VIP 12 步、金币 A 30 次、金币 B 约 40 次、宝箱 50 次、餐补 4 次、兑换 2 次）
+- 2 个账号：全天约 304 个子请求，约 17:00 前完成；3 个账号：约 432 个 = 日容量上限，可能跑不满金币任务（宝箱 / 餐补 / 主流程不受影响）
+- 网络全挂时：所有后台任务 1~3 次失败后自动终止，常驻任务按 10 分钟 / 30 分钟退避探测，全天 ≤432 次，不会失控重试
 
 ---
 
@@ -451,6 +492,15 @@ curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
 
 **Q：豪华 VIP 进度卡在 `x/5` / 显示「未达标」？**
 5 档任务每档 1000 币，攒满 5000 币才兑换 1 天。中途失败会保留已完成的档位，第二天接着做；「跳过」通常是周上限、账号上限或兑换间隔未到，日志里会写明原因。
+
+**Q：为什么点了「立即领取」只跑了一小会儿？**
+免费版每次调用只有 10ms CPU，手动触发一次最多推进 3 个子请求（流式日志会写明「本次已推进 N 个子请求」），剩余步骤由每 10 分钟一次的 tick 自动续跑。不用一直开着页面，稍后刷新状态页即可。
+
+**Q：每天什么时候跑完？**
+01:10 起概念版签到、01:20 起豪华 VIP + 金币批次 A、02:40 起金币批次 B，都由 tick 分步推进：单账号约 09:00 前全部完成，宝箱 / 餐补按到点时间全天进行。可到 Cloudflare 面板 → Workers → kgcheckin → Logs 查看每次 tick 的日志。
+
+**Q：之前能跑通，为什么要改成队列？**
+旧版一条 cron 里连续打几十个请求，单次 CPU 实测 20~63ms，超过免费版 10ms 上限（超了会被 1102 终止，表现为任务随机漏跑）。现在每次调用最多 3 个子请求，进度全部落 KV，跨 tick 续跑，额度上更稳。
 
 **Q：同一个酷狗账号概念版和豪华 VIP 都加，会冲突吗？**
 不会。两边是不同 KV key、不同 cron、不同接口；同一个账号也可以既签到又领豪华 VIP。

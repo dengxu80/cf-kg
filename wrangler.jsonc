@@ -3,24 +3,25 @@
   "name": "kgcheckin",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
-  "compatibility_flags": ["nodejs_compat"],
+  // 不再需要 nodejs_compat：crypto 已改为纯 JS + WebCrypto（见 src/kugou/crypto.js），
+  // 去掉后冷启动不用加载 node 兼容层，cron 首次调用的 CPU 更低
   "observability": {
     "enabled": true
   },
-  // 四条独立 cron（免费版上限 5 条），避免「每次调用 50 子请求」上限被突破：
-  //   10 17 * * * → 北京 01:10 概念版签到
-  //   20 17 * * * → 北京 01:20 豪华 VIP + 金币批次 A
-  //   40 18 * * * → 北京 02:40 金币批次 B + 兑换
-  //   */10 * * * * → 每 10 分钟宝箱 1105 + 餐补 1108
+  // 四条独立 cron（免费版上限 5 条）：
+  //   10 17 * * * → 北京 01:10 概念版签到计划标记（0 子请求）
+  //   20 17 * * * → 北京 01:20 豪华 VIP + 金币批次 A 计划标记
+  //   40 18 * * * → 北京 02:40 金币批次 B 计划标记
+  //   1,11,21,31,41,51 * * * * → 每 10 分钟偏移（避开 10/20/40 分）推进队列，每次 ≤3 子请求
   "triggers": {
-    "crons": ["10 17 * * *", "20 17 * * *", "40 18 * * *", "*/10 * * * *"]
+    "crons": ["10 17 * * *", "20 17 * * *", "40 18 * * *", "1,11,21,31,41,51 * * * *"]
   },
   // 首次部署前先创建 KV namespace 并把 id 填进来：
   //   npx wrangler kv namespace create KG_KV
   "kv_namespaces": [
     {
       "binding": "KG_KV",
-      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+      "id": "3ff4bc44b40a4011b99590e22ae0c516"
     }
   ]
 }

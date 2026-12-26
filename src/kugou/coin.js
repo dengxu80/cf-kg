@@ -104,13 +104,17 @@ function errcodeOf(body) {
 export function parseCoinSubmit(body) {
   const code = errcodeOf(body);
   const awards = body?.data?.awards || {};
+  const state = body?.data?.state || {};
   return {
     ok: body?.status === 1 && !code,
     errcode: code,
     error: body?.error || '',
     coins: Math.floor(Number(awards.coins || 0)) || 0,
-    done: Number(body?.data?.state?.done_count ?? 0),
-    max: Number(body?.data?.state?.max_done_count ?? 0),
+    done: Number(state.done_count ?? 0),
+    max: Number(state.max_done_count ?? 0),
+    // 服务端一般会带回下次可领时间；没有时由调用方按 10 分钟冷却兜底
+    nextAwardTime: Number(state.next_award_time || 0) || 0,
+    serverTime: Number(state.server_time || body?.data?.ts || 0) || 0,
   };
 }
 

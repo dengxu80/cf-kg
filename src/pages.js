@@ -524,7 +524,7 @@ td.gain{color:#6ee7b7}
         </span>
         <div>
           <h2>金币任务</h2>
-          <div class="panel-meta">02:40 批量刷币 · 每 10 分钟宝箱 / 餐补 · 每日兑 2 天豪华 VIP</div>
+          <div class="panel-meta">02:40 起队列刷币 · 每 10 分钟推进 · 宝箱 / 餐补 / 每日兑 2 天豪华 VIP</div>
         </div>
       </div>
       <span class="badge cyan">FARM</span>
@@ -671,7 +671,7 @@ td.gain{color:#6ee7b7}
         </span>
         <div>
           <h2>手动执行</h2>
-          <div class="panel-meta">实时流式日志 · 多账号约需 1-4 分钟</div>
+          <div class="panel-meta">手动触发立即推进 3 个子请求 · 其余由每 10 分钟定时任务续跑</div>
         </div>
       </div>
       <span class="badge cyan">CONSOLE</span>
@@ -750,8 +750,8 @@ document.querySelectorAll('[data-run]').forEach(function (btn) {
     termEl.classList.add('show');
     logEl.textContent = '';
     appendLog(type === 'std'
-      ? '触发豪华 VIP 领取 + 金币任务（约 1-3 分钟）...'
-      : '触发概念版签到（多账号约需 1-4 分钟）...');
+      ? '提交豪华 VIP + 金币任务到队列（本次推进 ≤3 个子请求，其余由定时任务续跑）...'
+      : '提交概念版签到到队列（本次推进 ≤3 个子请求，其余由定时任务续跑）...');
     try {
       var resp = await fetch('/api/checkin?type=' + type, {
         method: 'POST',
@@ -769,7 +769,7 @@ document.querySelectorAll('[data-run]').forEach(function (btn) {
         if (chunk.done) break;
         appendLog(decoder.decode(chunk.value, { stream: true }));
       }
-      appendLog('--- 完成，3 秒后刷新状态 ---');
+      appendLog('--- 本次推进完成，3 秒后刷新状态（剩余步骤由每 10 分钟定时任务续跑）---');
       setTimeout(function () { location.reload(); }, 3000);
     } catch (e) {
       appendLog('请求失败: ' + e.message);
