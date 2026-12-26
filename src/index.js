@@ -3,13 +3,7 @@
 //   酷狗音乐：/mstc/musicsymbol/v1 豪华 VIP（5 档任务 + 5000 币兑换 1 天）
 import { beijingDate } from './checkin.js';
 import { ensureCoinDay, coinQuery } from './coin.js';
-import {
-  runTick,
-  markPlan,
-  markManualPlan,
-  TICK_CRON,
-  TICK_SUBREQ_LIMIT,
-} from './scheduler.js';
+import { runTick, markManualPlan, TICK_CRON, TICK_SUBREQ_LIMIT } from './scheduler.js';
 import {
   getUsers,
   upsertUser,
@@ -23,22 +17,17 @@ import { cryptoMd5, cryptoAesEncrypt, cryptoAesDecrypt, cryptoRSAEncrypt } from 
 
 const QR_TTL = 120; // 二维码有效期（秒）
 
-// 定时任务（免费版最多 5 条 cron；每条调用 10ms CPU / 50 子请求）
-// 3 条定点 cron 只写计划标记（0 子请求），真正执行由每 10 分钟偏移的 tick 以 ≤3 子请求/次推进
-const CRON_CONCEPT = '10 17 * * *'; // 北京 01:10 —— 标记概念 VIP 计划
-const CRON_SVIP = '20 17 * * *'; // 北京 01:20 —— 标记豪华 VIP + 金币批次 A 计划
-const CRON_COIN = '40 18 * * *'; // 北京 02:40 —— 标记金币批次 B 计划
-const CRON_TICK = TICK_CRON; // 1,11,21,31,41,51 * * * *（避开 10/20/40 分）
+// 只保留 1 条 cron（免费版每账号共 5 条，省下来给别的任务）：
+// 每 10 分钟一次 tick，每次最多 3 个子请求；每天的定点计划（01:10 概念版、01:20 豪华 VIP + 金币 A、
+// 02:40 金币 B）由 tick 按北京时间判断到期后入队，等价于原来的 3 条定点 cron
+const CRON_TICK = TICK_CRON; // 1,11,21,31,41,51 * * * *
 
 export default {
   /**
-   * 定时任务 —— 按 cron 表达式分流
+   * 定时任务 —— 只有一条 tick cron
    */
   async scheduled(event, env, ctx) {
     const cron = event.cron;
-    if (cron === CRON_SVIP) return ctx.waitUntil(markPlan(env, 'svip'));
-    if (cron === CRON_COIN) return ctx.waitUntil(markPlan(env, 'coinb'));
-    if (cron === CRON_CONCEPT) return ctx.waitUntil(markPlan(env, 'concept'));
     if (cron === CRON_TICK) return ctx.waitUntil(runTick(env));
     console.warn(`[cron] unknown expression ignored: ${cron}`);
   },

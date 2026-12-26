@@ -1,9 +1,10 @@
 // 每日任务调度器 —— 把原来塞在 4 条 cron 里的循环拆成可持久化的「队列 + 每 10 分钟小步推进」
 //
-// 背景（Workers 免费版）：每次调用只有 10ms CPU、最多 50 个子请求、KV 每天 1000 次写。
-// 旧实现一条 cron 里连续打几十个子请求，CPU 直接 20~60ms。现在：
-//   - 每天 3 条定点 cron 只写一个计划标记（0 个子请求，1 次 KV 写）
-//   - 每 10 分钟（偏移到 :01/:11/... 避开定点 cron）的 tick 读取队列，最多执行 3 个子请求
+// 背景（Workers 免费版）：每次调用只有 10ms CPU、最多 50 个子请求、KV 每天 1000 次写、账号级 5 条 cron。
+// 旧实现一条 cron 里连续打几十个子请求，CPU 直接 20~60ms。现在只保留 1 条 cron：
+//   - 每 10 分钟一次 tick（1,11,21,31,41,51 * * * *），最多执行 3 个子请求
+//   - 每天的概念版（01:10）/ 豪华 VIP + 金币 A（01:20）/ 金币 B（02:40）计划由 tick 按北京时间判断到期后入队，
+//     等价于原来 3 条定点 cron，但不再占用 cron 额度（账号只用了 2/5 条：本 Worker 1 条 + workbuddy 1 条）
 //   - 所有流程进度/游标落在 KV（queue / coin_state(_std) / state(_std)），可跨 tick 续跑
 //
 // 队列 job 类型：
@@ -52,12 +53,11 @@ export const TICK_CRON = '1,11,21,31,41,51 * * * *';
 export const TICK_SUBREQ_LIMIT = 3;
 
 const QUEUE_KEY = 'queue';
-const PLAN_KEYS = {
-  concept: 'plan_concept',
-  svip: 'plan_svip',
-  coinb: 'plan_coinb',
-  manual: 'plan_manual',
-};
+const MANUAL_PLAN_KEY = 'plan_manual';
+// 每日计划的北京时间（当天第几分钟）：概念版 01:10、豪华 VIP + 金币 A 01:20、金币 B 02:40
+const PLAN_AT_MIN = { concept: 70, svip: 80, coinb: 160 };
+// 队列刚建立（新的一天 / 新部署）时，计划时间已过去超过这个分钟数就不再补跑当天计划（避免中午部署把当天任务重跑一遍）
+const FRESH_SKIP_GRACE_MIN = 30;
 const RECURRING = ['chest', 'meal', 'exchange'];
 const EXCHANGE_RETRY_MS = 30 * 60 * 1000;
 
@@ -81,6 +81,12 @@ function maskDisplayName(name) {
 
 function displayName(user) {
   return user.nickname ? maskDisplayName(user.nickname) : maskIdentifier(user.userid);
+}
+
+/** 北京时间当天第几分钟（0~1439） */
+function beijingMinuteOfDay() {
+  const bj = new Date(Date.now() + 8 * 60 * 60 * 1000);
+  return bj.getUTCHours() * 60 + bj.getUTCMinutes();
 }
 
 function parseJson(raw) {
@@ -630,6 +636,7 @@ function afterExchangeStep(st, used, nowMs) {
 function newQueue(date) {
   return {
     date,
+    createdAt: Date.now(),
     rr: 0,
     plans: {},
     manualSeq: 0,
@@ -808,13 +815,7 @@ export async function runTick(env, opts = {}) {
     }
   };
 
-  const [queueRaw, pcRaw, psRaw, pbRaw, pmRaw] = await Promise.all([
-    kv.get(QUEUE_KEY),
-    kv.get(PLAN_KEYS.concept),
-    kv.get(PLAN_KEYS.svip),
-    kv.get(PLAN_KEYS.coinb),
-    kv.get(PLAN_KEYS.manual),
-  ]);
+  const [queueRaw, pmRaw] = await Promise.all([kv.get(QUEUE_KEY), kv.get(MANUAL_PLAN_KEY)]);
 
   let q = parseJson(queueRaw);
   let fresh = false;
@@ -826,6 +827,20 @@ export async function runTick(env, opts = {}) {
   let qDirty = fresh;
   // 本次调用（手动触发）需要优先推进的 job id 集合
   const manualIds = new Set();
+
+  /* ── 0) 每日计划到期判断（用 1 条 tick cron 代替原来的 3 条定点 cron） ── */
+
+  const dueMin = beijingMinuteOfDay();
+  // 队列刚建立 / 旧版遗留队列（没有 createdAt）：当天计划时间已过去较久的，视为今天不再补跑
+  if (fresh || !q.createdAt) {
+    for (const k of Object.keys(PLAN_AT_MIN)) {
+      if (dueMin >= PLAN_AT_MIN[k] + FRESH_SKIP_GRACE_MIN) q.plans[k] = date;
+    }
+    if (!q.createdAt) {
+      q.createdAt = Date.now();
+      qDirty = true;
+    }
+  }
 
   const usersCache = {};
   async function usersOf(kind) {
@@ -848,11 +863,8 @@ export async function runTick(env, opts = {}) {
   const listKind = stdUsers.length > 0 ? 'std' : 'concept';
   const currentUsers = await usersOf(listKind);
 
-  /* ── 1) 应用当天的计划标记（定点 cron / 手动触发写的） ── */
+  /* ── 1) 应用当天到期的计划（按北京时间判断，每个计划每天只入队一次） ── */
 
-  const pC = parseJson(pcRaw);
-  const pS = parseJson(psRaw);
-  const pB = parseJson(pbRaw);
   let pM = parseJson(pmRaw);
   if (pM && pM.date !== date) pM = null;
   if (
@@ -863,7 +875,8 @@ export async function runTick(env, opts = {}) {
     pM = opts.manual;
   }
 
-  if (pC && pC.date === date && q.plans.concept !== date) {
+  // 01:10 起：概念版签到
+  if (dueMin >= PLAN_AT_MIN.concept && q.plans.concept !== date) {
     const users = await usersOf('concept');
     if (users.length) {
       q.concept.order = users.map((u) => String(u.userid));
@@ -881,13 +894,15 @@ export async function runTick(env, opts = {}) {
     qDirty = true;
   }
 
-  if (pS && pS.date === date && q.plans.svip !== date) {
+  // 01:20 起：豪华 VIP 5 档 + 金币批次 A
+  if (dueMin >= PLAN_AT_MIN.svip && q.plans.svip !== date) {
     if (currentUsers.length) addSvipPlanJobs(q, listKind, currentUsers, 'cron', '');
     q.plans.svip = date;
     qDirty = true;
   }
 
-  if (pB && pB.date === date && q.plans.coinb !== date) {
+  // 02:40 起：金币批次 B + 再尝试一轮兑换
+  if (dueMin >= PLAN_AT_MIN.coinb && q.plans.coinb !== date) {
     if (currentUsers.length) {
       addCoinBJobs(q, listKind, currentUsers);
       // 对齐旧 02:40 行为：批次 B 之后总要再尝试一轮兑换（余额/金币够了就兑）
@@ -1179,35 +1194,11 @@ export async function runTick(env, opts = {}) {
   return { date, used: budget.used, logs };
 }
 
-/* ─────────────── 定点 cron 只写计划标记 ─────────────── */
-
-/**
- * which = 'concept' | 'svip' | 'coinb'
- * 只做 1 次账号池读取 + 1 次 KV 写，真正的子请求留给 tick。
- */
-export async function markPlan(env, which) {
-  const kv = env.KG_KV;
-  const date = beijingDate();
-  if (which === 'concept') {
-    const users = await getUsers(kv, 'concept');
-    if (!users.length) return { ok: false, plan: which, reason: 'no concept accounts' };
-    await kv.put(PLAN_KEYS.concept, JSON.stringify({ date }));
-    return { ok: true, plan: which, date, count: users.length };
-  }
-  const stdUsers = await getUsers(kv, 'std');
-  const kind = stdUsers.length ? 'std' : 'concept';
-  const users = kind === 'std' ? stdUsers : await getUsers(kv, 'concept');
-  if (!users.length) return { ok: false, plan: which, reason: 'no accounts' };
-  const key = which === 'svip' ? PLAN_KEYS.svip : PLAN_KEYS.coinb;
-  await kv.put(key, JSON.stringify({ date }));
-  return { ok: true, plan: which, date, kind, count: users.length };
-}
-
 /** 手动执行：只写一个带序号的计划标记 */
 export async function markManualPlan(env, type) {
   const date = beijingDate();
   const seq = Date.now();
   const planType = type === 'std' ? 'std' : 'concept';
-  await env.KG_KV.put(PLAN_KEYS.manual, JSON.stringify({ date, seq, type: planType }));
+  await env.KG_KV.put(MANUAL_PLAN_KEY, JSON.stringify({ date, seq, type: planType }));
   return { date, seq, type: planType };
 }
