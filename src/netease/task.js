@@ -28,6 +28,20 @@ export const MAX_EXCHANGE_ROUNDS = 6;
 export const MAX_STEPS_PER_CALL = 8;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 当前商品是否为「会员日卡」：
+ *   非会员 → eSource=core_normal、商品「免费听歌时长24小时」（不兑换）
+ *   黑胶 VIP → eSource=core_vip、商品「黑胶VIP天卡」
+ *   黑胶 SVIP → eSource=core_vip_svip、商品「黑胶SVIP升级天卡」
+ * 非会员账号只攒云贝，不兑免费听歌，等账号变成会员（商品变会员日卡）再兑。
+ */
+export function isMemberExchange(r) {
+  const es = String(r?.eSource || '');
+  if (es && es !== 'core_normal') return true;
+  const name = String(r?.productName || '');
+  return /黑胶|SVIP|续/.test(name) && !/免费听歌/.test(name);
+}
 // 兼容旧字段名（结果页展示用）
 export const DAY_VIP_FALLBACK_COST = 4500;
 
@@ -231,6 +245,22 @@ export async function stepNetease(job, user, budget) {
       return finish({ status: '失败', error: cur.error });
     }
     if ((r.balance ?? 0) >= r.price) {
+      if (!isMemberExchange(r)) {
+        // 非会员：不兑「免费听歌」，继续攒云贝（或等账号变成会员再兑）
+        add('info', `非会员：当前商品「${D.productName}」不是会员日卡，跳过兑换，继续攒云贝`);
+        if (r.ad && !r.ad.limit && r.ad.preExtraInfo) {
+          G.adInfo = r.ad;
+          G.phase = 'request';
+          G.coinsBefore = r.balance;
+          cur.stage = 'adGain';
+          return { done: false };
+        }
+        const msg = `未兑换：非会员，跳过「${D.productName}」（${r.balance ?? 0}/${r.price}）`;
+        cur.exchangeText = cur.exchangeText ? `${cur.exchangeText}；${msg}` : msg;
+        add('info', msg);
+        cur.stage = 'done';
+        return finish({ status: '成功' });
+      }
       cur.stage = 'exchange';
       X.phase = 'attempt';
       X.beforePrice = r.price;
@@ -383,7 +413,7 @@ export async function stepNetease(job, user, budget) {
         G.phase = 'request';
         G.snap = null;
         G.adInfo = null;
-        if (r.price != null && after != null && after >= r.price) {
+        if (r.price != null && after != null && after >= r.price && isMemberExchange(r)) {
           cur.stage = 'exchange';
           X.phase = 'attempt';
           X.beforePrice = r.price;
@@ -391,8 +421,14 @@ export async function stepNetease(job, user, budget) {
           X.done = false;
           return { done: false };
         }
+        const nonMember = !isMemberExchange(r);
+        if (r.price != null && after != null && after >= r.price && nonMember) {
+          add('info', `非会员：当前商品「${r.productName || D.productName}」不是会员日卡，跳过兑换，继续攒云贝`);
+        }
         if (!r.ad || r.ad.limit || !r.ad.preExtraInfo) {
-          const msg = `未兑换：${after ?? 0}/${r.price ?? '?'}，今日广告已达上限`;
+          const msg = nonMember
+            ? `未兑换：非会员，跳过「${r.productName || D.productName}」（${after ?? 0}/${r.price ?? '?'}），今日广告已达上限`
+            : `未兑换：${after ?? 0}/${r.price ?? '?'}，今日广告已达上限`;
           cur.exchangeText = cur.exchangeText ? `${cur.exchangeText}；${msg}` : msg;
           add('info', msg);
           cur.stage = 'done';

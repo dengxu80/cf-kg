@@ -138,7 +138,7 @@ function makeYunbeiBackend(state) {
         code: 200,
         data: {
           yunbeiBalance: state.coins,
-          products: [{ productStatus: 3, productType: 1, product: { name: '免费听歌时长24小时', price: state.price, skuId: SKU_ID } }],
+          products: [{ productStatus: 3, productType: 1, esource: state.eSource || 'core_vip', product: { name: state.productName || '黑胶VIP天卡', price: state.price, skuId: SKU_ID } }],
           yunbeiAdInfo: {
             limit,
             baseSource: 515,
@@ -306,4 +306,28 @@ test('免费听歌：兑换后价格未变且余额未扣 → 判未确认', asy
   assert.match(r.result.exchangeText, /兑换未确认/);
   assert.equal(r.result.exchanged, false);
   assert.equal(DAY > 0, true);
+});
+
+test('免费听歌：非会员只攒云贝不兑「免费听歌」，广告到上限后收尾', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = { coins: 5000, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 1, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], productName: '免费听歌时长24小时', eSource: 'core_normal', publicKey: await genPublicKey() };
+  const base = makeYunbeiBackend(state);
+  installEnv(null, async (pathname, init, u) => {
+    if (pathname === '/eapi/ordering/web/digital') throw new Error('非会员不应调用兑换接口');
+    return base(pathname, init, u);
+  });
+  const { makeNeteaseJob, stepNetease, isMemberExchange } = await import('../src/netease/task.js');
+  assert.equal(isMemberExchange({ eSource: 'core_normal', productName: '免费听歌时长24小时' }), false);
+  assert.equal(isMemberExchange({ eSource: 'core_vip', productName: '黑胶VIP天卡' }), true);
+  assert.equal(isMemberExchange({ eSource: 'core_vip_svip', productName: '黑胶SVIP升级天卡' }), true);
+  const user = { uid: '9001', cookie: 'MUSIC_U=secret-a', nickname: '甲用户' };
+  const job = makeNeteaseJob(user, 'manual');
+  const budget = makeTestBudget(30);
+  let r = { done: false };
+  for (let i = 0; i < 20 && !r.done; i += 1) r = await stepNetease(job, user, budget);
+  assert.equal(r.done, true);
+  assert.equal(state.orders, 0, '非会员不应下单兑换');
+  assert.equal(state.gains, 1, '余额够也继续领广告，直到广告上限');
+  assert.match(r.result.exchangeText, /非会员/);
+  assert.equal(r.result.exchanged, false);
 });
