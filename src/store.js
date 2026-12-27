@@ -95,4 +95,69 @@ export async function saveCoinState(kv, state, kind = 'concept') {
   await kv.put(keys(kind).coin, JSON.stringify(state));
 }
 
+// ── 网易云音乐（云贝签到）：独立于酷狗两套账号池 ──
+const NETEASE_USERS_KEY = 'netease_users';
+const NETEASE_STATE_KEY = 'netease_state';
+
+function parseJson(raw) {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** 读取网易云账号列表：[{ uid, cookie, nickname, addedAt }] */
+export async function getNeteaseUsers(kv) {
+  const arr = parseJson(await kv.get(NETEASE_USERS_KEY));
+  return Array.isArray(arr) ? arr : [];
+}
+
+export async function saveNeteaseUsers(kv, users) {
+  await kv.put(NETEASE_USERS_KEY, JSON.stringify(users));
+}
+
+/** 新增或更新网易云账号（按 uid 去重；Cookie 变更立即生效） */
+export async function addNeteaseUser(kv, { uid, cookie, nickname }) {
+  const users = await getNeteaseUsers(kv);
+  const idx = users.findIndex((u) => String(u.uid) === String(uid));
+  if (idx >= 0) {
+    users[idx] = {
+      ...users[idx],
+      cookie,
+      ...(nickname ? { nickname } : {}),
+    };
+  } else {
+    users.push({
+      uid: String(uid),
+      cookie,
+      nickname: nickname || '',
+      addedAt: Date.now(),
+    });
+  }
+  await saveNeteaseUsers(kv, users);
+  return users;
+}
+
+export async function removeNeteaseUser(kv, uid) {
+  const users = await getNeteaseUsers(kv);
+  const next = users.filter((u) => String(u.uid) !== String(uid));
+  if (next.length === users.length) return false;
+  await saveNeteaseUsers(kv, next);
+  return true;
+}
+
+export async function getNeteaseState(kv) {
+  return parseJson(await kv.get(NETEASE_STATE_KEY));
+}
+
+export async function saveNeteaseState(kv, state) {
+  await kv.put(NETEASE_STATE_KEY, JSON.stringify(state));
+}
+
+export async function clearNeteaseState(kv) {
+  await kv.delete(NETEASE_STATE_KEY);
+}
+
 export { keys as storeKeys };

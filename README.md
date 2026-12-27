@@ -1,6 +1,6 @@
-# cf-kg · 酷狗概念版自动签到 + 每日金币
+# cf-kg · 酷狗概念版自动签到 + 每日金币 + 网易云云贝
 
-两条**互相独立**的自动化线，可只用其一，也可都用：
+两条**互相独立**的酷狗自动化线（Worker 侧另含网易云「免费听歌」云贝任务），可只用其一，也可都用：
 
 | | ① VIP 签到 | ② 每日金币 |
 |---|---|---|
@@ -13,9 +13,9 @@
 
 > 两者**不共享账号数据**：Worker 的账号在你的 KV 里，金币脚本的账号在 `KGGNB` 里。同一个酷狗账号可以两边都加，互不影响（Worker 只做签到，金币脚本只跑金币）。
 >
-> Worker 侧现在支持**两种 VIP**：概念版（听歌 + 广告，`/youth/*`）与酷狗音乐**豪华 VIP**（5 档任务攒 5000 币，`/mstc/musicsymbol/v1`），并内置了金币任务（宝箱 / 餐补 / 刷币 / 金币兑豪华 VIP）。两者各自扫码入口、各自账号池，互不影响（共用同一条 tick cron 按时间分别推进）。
+> Worker 侧现在支持**两种 VIP**：概念版（听歌 + 广告，`/youth/*`）与酷狗音乐**豪华 VIP**（5 档任务攒 5000 币，`/mstc/musicsymbol/v1`），并内置了金币任务（宝箱 / 餐补 / 刷币 / 金币兑豪华 VIP）。两者各自扫码入口、各自账号池，互不影响（共用同一条 tick cron 按时间分别推进）。另新增**网易云音乐 · 免费听歌**任务线：在扫码登录页用「网易云音乐 APP」扫码添加账号，每天 00:10 后**只跑云贝中心「全天免费听歌」这一条线**——`point/home/core` 读余额/商品/广告入口 → 云贝不足时走「赚云贝」激励视频（`ad/get` → `start` → `click` → `incentive/video` → `rights/gain`，真实 `reqParam`）→ 余额够当前价（如 4500）时下单兑换 1 天（`POST /eapi/ordering/web/digital`，需 App 风控 `checkToken`）。**整条链路走 XEAPI**（X25519 + HKDF + AES-GCM 动态密钥，纯 WebCrypto 复刻 `libAegisSDK.so` 9.6.48），KV `netease_users` / `netease_state`。不做签到、连签、任务领奖、看视频得云贝、浏览会员中心或任何社交任务。
 >
-> Worker 侧全部流程由**队列调度器**（`src/scheduler.js`）推进：只保留 **1 条每 10 分钟一次的 cron**，每次最多 **3 个子请求**；每天的定点计划（01:10 概念版、01:20 豪华 VIP + 金币 A、02:40 金币 B）由 tick 按北京时间判断到期后入队，专为 Workers 免费版 10ms CPU / 5 条 cron 限制设计（见[五、关键实现说明](#五关键实现说明)）。
+> Worker 侧全部流程由**队列调度器**（`src/scheduler.js`）推进：只保留 **1 条每 5 分钟一次的 cron**，每次最多 **24 个子请求**；每天的定点计划（00:10 网易云免费听歌、01:10 概念版、01:20 豪华 VIP + 金币 A、02:40 金币 B）由 tick 按北京时间判断到期后入队。网易云任务启用**快进模式**：一次调用内连续跑完一条广告的完整链路（含 9s/8s 等待，约 19 秒），不再一个 tick 只推进一步（见[五、关键实现说明](#五关键实现说明)）。
 
 移植自 [develop202/kgcheckin](https://github.com/develop202/kgcheckin)（Actions 版），API 层参考 [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi)。
 
@@ -54,12 +54,25 @@ Worker 里跑两条互相独立的领取逻辑：
 | 账号池（KV） | `userinfo` / `state` | `userinfo_std` / `state_std` |
 | 自动执行 | 北京时间 **01:10** | 北京时间 **01:20** |
 
+另有一条独立的**网易云音乐云贝**任务线：
+
+| | 网易云免费听歌（云贝中心） |
+|---|---|
+| 每天做什么 | **仅「全天免费听歌」**：`home/core` 读余额/商品/广告入口 → 余额不足走「赚云贝」激励视频（一条广告约 19s 跑完，单次 +600~1400 云贝）→ 余额 ≥ 当前价（如 4500）时下单兑换 1 天 |
+| 添加方式 | 扫码登录页用「网易云音乐 APP」扫码（`/weapi/login/qrcode/unikey` 申请、`/weapi/login/qrcode/client/login` 轮询，803 后自动提取登录 Cookie） |
+| 账号池（KV） | `netease_users` / `netease_state` |
+| 自动执行 | 北京时间 **00:10** 后首个 tick 入队；快进模式一条广告 1 个 tick 跑完，每 5 分钟一个 tick |
+| 加密 | 全链路 XEAPI（`src/netease/xeapi.js`）：X25519 + HKDF-SHA256 + AES-128-GCM 加密动态密钥（S）、AES-256-ECB 静态密钥 + 旋转混淆（C） |
+| 已知限制 | 下单接口 `/eapi/ordering/web/digital` 需 App 风控 `checkToken`（= `X-antiCheatToken`，一次性），缺失返回 `407 需重新验证身份`；广告领奖、余额查询均已实测可用 |
+| 范围 | 只做「免费听歌」这一条线；不做签到、连签、任务领奖、看视频赚云贝、浏览会员中心或任何社交互动/抽奖 |
+
 没添加「酷狗音乐」专用账号时，豪华 VIP 会自动**回退复用概念版账号池**（同一个酷狗账号的 token 也能读标准版接口），老账号无需重新扫码；想严格隔离时再用酷狗音乐 APP 扫一次即可。
 
 **免费计划限制**（已按此设计）：每次调用只有 **10ms CPU**、50 个子请求，KV 每天 1000 次写。旧实现把整条流程塞进一次 cron 调用（几十个子请求、20~60ms CPU），有超限风险；现在改成**持久化队列 + 小步推进**：
 
-- 只有 **1 条 cron**（`1,11,21,31,41,51 * * * *`，每小时 `:01/:11/.../:51`），每次最多 **3 个子请求**
-- 每天的定点计划不再单独占 cron：tick 按北京时间判断到期（≥01:10 概念版、≥01:20 豪华 VIP + 金币 A、≥02:40 金币 B）后写入队列，效果与原来 3 条定点 cron 相同；错过某个 tick 会在下一个 tick 自动补上
+- 只有 **1 条 cron**（`1,6,11,16,21,26,31,36,41,46,51,56 * * * *`，每 5 分钟一次），每次最多 **24 个子请求**
+- 每天的定点计划不再单独占 cron：tick 按北京时间判断到期（≥00:10 网易云免费听歌、≥01:10 概念版、≥01:20 豪华 VIP + 金币 A、≥02:40 金币 B）后写入队列，效果与原来多条定点 cron 相同；错过某个 tick 会在下一个 tick 自动补上
+- 网易云任务**快进模式**：一次调用内连续跑完一条广告的完整链路（`ad/get → start → click×2 → video → claim → verify`，含 9s/8s 等待），约 19 秒 / 条
 - 实测（模拟整日）：单账号全天约 **152 个子请求**、单次峰值 3 个、KV 写约 104 次；所有定时任务在北京时间 **09:00 前**跑完，宝箱 50/50、餐补 4/4、豪华 VIP 1 天 + 金币兑 1 天（共 2 天）全部拿满
 - 账号级 cron 用量从 5/5（本 Worker 4 条 + workbuddy 1 条）降到 **2/5**，空出 3 个槽位
 
@@ -79,7 +92,7 @@ Worker 里跑两条互相独立的领取逻辑：
 
 ## 部署（三种方式，任选其一）
 
-三种方式效果完全一样：代码在 Cloudflare 跑、每 10 分钟一次 cron（每天北京 01:10 起自动签到）、token 存自己的 KV。**都只需要一个免费 Cloudflare 账号，不需要 GitHub Token / Actions / Secret。**
+三种方式效果完全一样：代码在 Cloudflare 跑、每 5 分钟一次 cron（每天北京 01:10 起自动签到）、token 存自己的 KV。**都只需要一个免费 Cloudflare 账号，不需要 GitHub Token / Actions / Secret。**
 
 > ⚠️ 大陆网络下 `workers.dev` 域名可能无法访问（DNS 污染 / 连接重置）。这不影响 Worker 运行和定时签到，只是网页打不开。绑定**自定义域名**即可解决。
 
@@ -119,7 +132,7 @@ cron（`triggers.crons`）写在 `wrangler.jsonc` 里，**随部署自动生效*
 
 ### 方式 B：单文件粘贴
 
-不用 fork、不用命令行。代码已打包成自包含单文件：**[`standalone/index.js`](standalone/index.js)**（含全部源码 + `qrcode` 依赖，压缩后约 140 KB，无任何密钥/ID）。
+不用 fork、不用命令行。代码已打包成自包含单文件：**[`standalone/index.js`](standalone/index.js)**（含全部源码 + `qrcode` 依赖，压缩后约 161 KB，无任何密钥/ID）。
 
 **1. 创建 KV**：同方式 A 第 1 步。
 
@@ -159,16 +172,17 @@ npm run deploy
 改动源码后重新 `npm run deploy`。重新生成方案 B 的单文件：
 
 ```bash
-npx wrangler deploy --dry-run --outdir standalone
+npm run build:standalone   # 等价于 wrangler deploy --dry-run --outdir standalone --minify
 ```
 
 ### 每日执行时间
 
 ```jsonc
 // wrangler.jsonc
-"crons": ["1,11,21,31,41,51 * * * *"]
-// 每小时 :01/:11/:21/:31/:41/:51 各触发一次 → 推进队列，每次 ≤3 子请求
+"crons": ["1,6,11,16,21,26,31,36,41,46,51,56 * * * *"]
+// 每 5 分钟（:01/:06/.../:56）触发一次 → 推进队列，每次 ≤24 子请求
 // 每日计划在 tick 内按北京时间判断到期后入队：
+//   ≥ 00:10 → 网易云免费听歌：home/core → 赚云贝广告 → 余额够则下单兑换 1 天
 //   ≥ 01:10 → 概念版签到
 //   ≥ 01:20 → 豪华 VIP 5 档 + 金币批次 A
 //   ≥ 02:40 → 金币批次 B + 再尝试一轮兑换
@@ -184,28 +198,31 @@ npx wrangler deploy --dry-run --outdir standalone
 
 1. 打开 `/login`，页面有**两张二维码卡片**：概念版卡片用**酷狗概念版 APP** 扫，酷狗音乐卡片用**酷狗音乐 APP** 扫，二维码有效期 2 分钟
 2. 扫码成功后 token 自动存入对应账号池，跳到状态页
-3. 状态页分「概念版」「豪华 VIP」两个板块；两个「立即领取」按钮会把任务加入队列并**立刻推进最多 3 个子请求**（流式返回日志），剩余步骤由每 10 分钟一次的 tick 自动续跑，稍后刷新页面即可看到结果
-4. 每天 01:10 起领概念 VIP、01:20 起领豪华 VIP（分多个 tick 完成）；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号
+3. 状态页分「概念版」「豪华 VIP」「网易云音乐 · 免费听歌」三个板块；手动按钮会把对应任务加入队列并**立刻推进**（流式返回日志），剩余步骤由每 5 分钟一次的 tick 自动续跑，稍后刷新页面即可看到结果
+4. 每天 01:10 起领概念 VIP、01:20 起领豪华 VIP（分多个 tick 完成）；豪华 VIP 板块展示今日进度 `x/5`、本次获得金币、订单号；00:10 起网易云只跑免费听歌：`home/core` → 赚云贝广告（一条约 19 秒）→ 余额够 4500 则下单兑换 1 天
 5. 状态页「金币任务」面板展示今日收益、账户余额、今日兑换天数、宝箱/餐补次数；02:40 起批量刷币，余额够了自动兑换（SVIP 任务换 1 天 + 金币兑 1 天，共 2 天豪华 VIP）
-6. 「账号管理」按板块分开展示（昵称脱敏），删除后 token 立即从对应 KV 移除
+6. 「账号管理」按板块分开展示（昵称脱敏），删除后登录态立即从对应 KV 移除；网易云账号通过扫码登录页添加
 
 ### 接口
 
 | 路径 | 方法 | 说明 |
 |---|---|---|
-| `/` | GET | 状态页（双板块） |
-| `/login` | GET | 双扫码登录页 |
-| `/api/qr?type=concept\|std` | POST | 生成二维码，返回 `{key, svg, type}` |
+| `/` | GET | 状态页（三板块） |
+| `/login` | GET | 三扫码登录页（概念版 / 豪华 VIP / 网易云云贝） |
+| `/api/qr?type=concept\|std\|netease` | POST | 生成二维码，返回 `{key, svg, type}` |
 | `/api/qr/status?key=&type=` | GET | 轮询扫码状态（0 过期 / 1 未扫 / 2 待确认 / 4 成功） |
-| `/api/checkin?type=concept\|std` | POST | 手动签到 / 领取：加入队列并立刻推进 ≤3 个子请求，流式返回日志；剩余步骤由定时 tick 续跑 |
+| `/api/checkin?type=concept\|std` | POST | 手动签到 / 领取：加入队列并立刻推进，流式返回日志；剩余步骤由定时 tick 续跑 |
 | `/api/state?type=concept\|std` | GET | 最近一次执行结果 JSON |
 | `/api/accounts?type=concept\|std` | GET | 账号列表（脱敏，不含 token） |
 | `/api/accounts?type=concept\|std` | DELETE | 删除账号，body `{"id": "<列表返回的 id>"}` |
+| `/api/netease/status` | GET | 网易云账号列表（脱敏）与最近一次云贝结果 |
+| `/api/netease/account` | DELETE | 删除网易云账号，body `{"id": "<不透明id>"}`（不再提供 Cookie 粘贴写入） |
+| `/api/netease/checkin` | POST | 手动触发网易云免费听歌任务（流式日志，快进模式一次可跑完一条广告） |
 | `/api/svip/status` | GET | 只读查询豪华 VIP 进度（不产生领取动作） |
 | `/api/coin/status` | GET | 只读查询金币余额、今日收益、兑换天数 |
-| `/probe` | GET | 加密自检探针（纯 JS MD5 / WebCrypto AES / BigInt RSA，与 Node.js 逐字节一致） |
+| `/probe` | GET | 加密自检探针（纯 JS MD5 / WebCrypto AES / BigInt RSA / WEAPI 固定向量） |
 
-> `type` 省略时默认 `concept`。二维码记录里会写入归属类型，用错 APP 扫另一张卡会提示「类型不匹配」，避免串号。
+> `type` 省略时默认 `concept`；`netease` 仅用于扫码登录二维码。二维码记录里会写入归属类型，用错 APP 扫另一张卡会提示「类型不匹配」，避免串号。
 
 ---
 
@@ -336,6 +353,36 @@ python scripts/kglogin.py --remark 小号  # 自定义备注
 
 > 扫码流程与网页登录同款（`login-user.kugou.com` 二维码接口），拿到的 token 就是金币脚本可用的登录态。Worker 侧的 `/login` 是另一套 KV 存储，和 `KGGNB` 相互独立。
 
+## 网易云音乐（云贝任务，扫码登录）
+
+1. 打开 Worker 的 `/login` 页面，找到「网易云音乐 · 云贝」卡片；Worker 会调用 `/weapi/login/qrcode/unikey` 申请二维码并渲染。
+2. 用「网易云音乐 APP」扫描二维码并在手机上确认；前端每 2 秒轮询 `/weapi/login/qrcode/client/login`（状态码 800 过期 / 801 待扫码 / 802 已扫码待确认 / 803 登录成功）。
+3. 803 后 Worker 从响应 JSON 的 `cookie` 字段与 `Set-Cookie` 头提取并规范化登录态（只保留 `name=value`，附带 `os=pc`），再调用 `/weapi/w/nuser/account/get` 取得 uid / 昵称并存入 KV `netease_users`（支持多账号，按 uid 去重；重复扫码同一账号会更新 Cookie）。
+4. 页面与日志只显示脱敏昵称和不透明 id，**Cookie 不会返回给前端、不会写入日志**；删除账号按钮会同步清理队列任务与历史结果，Cookie 失效（code=301）时提示重新扫码。
+
+接口：`POST /api/qr?type=netease`、`GET /api/qr/status?type=netease&key=...`、`DELETE /api/netease/account`（`{"id":"<不透明id>"}`）、`GET /api/netease/status`、`POST /api/netease/checkin`（手动流式触发）。
+
+每日流程走**云贝中心「全天免费听歌」**这一条线（接口全走 XEAPI，`src/netease/xeapi.js` + `yunbei.js` + `task.js`）：
+
+```text
+listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbeiAdInfo)
+  → adGain(赚云贝：ad/get → start → click×2 → incentive/video → rights/gain → home/core 复核到账)
+  → exchange(余额 ≥ price：POST /eapi/ordering/web/digital → home/core 复核价格/余额)
+  → 下一阶段（价格变 8000…，最多 MAX_EXCHANGE_ROUNDS=6 轮）→ done
+```
+
+- **查状态**：`POST /xeapi/pointmall/point/home/core` → `data.yunbeiBalance`、`data.products[0].product.{price,skuId,name}`、`data.products[0].esource`、`data.yunbeiAdInfo.{amount, baseSource:515, actionUrl(含 preExtraInfo), limit}`。余额 ≥ `price` 就进兑换；否则看广告；`limit=true` 或没有 `actionUrl` 即「今日广告已达上限」收尾。
+- **赚云贝**（`source=515`，一条广告约 +600~1400 云贝，单条完整链路约 19 秒）：
+  1. `GET/POST /xeapi/ad/get?type_ids=["400002_0"]`，`adextjson` 里带 `source`、`preExtraInfo`（来自 `actionUrl` 的 `ext`）和真机设备档案 → 拿到广告对象（`extJson.contextInfo`、`generalRightsInfo`、`adSponsor`、`extMonitor`、`extMonitorInfo` 等）；
+  2. `POST /xeapi/ad/start/info/upload`（`dev_info` + `incentive_video{stageType:1}` + `ad_data`）；
+  3. 等 ≥9s（服务端 `clickStayTime=8`）后 `POST /xeapi/ad/monitor/click`（`action_id=10` 与 `12`，`channel=music`）；
+  4. 等 ≥8s 后 `POST /xeapi/ad/monitor/incentive/video`（`stageType:2`）；
+  5. `POST /xeapi/ad/listening/rights/gain`：`reqParam` 是 24 个字段的大对象（`reqUid=contextInfo.req_id`、`contextInfo`、`generalRightsInfo`、`appInfo`、`preExtraInfo`、`rightsExtJson`、`ext`、`exposureTime`/`clickTime`、`adPosition=400002`、`creativeType=2`、`rightsGainMethod=4`…），`code=200 && data.gainFlag=true` 才算成功；再查一次 `home/core` 确认余额真的增加。
+- **下单兑换**：真机抓包 + 探测确认是 `POST /eapi/ordering/web/digital`（经典 eapi 加密，不是 xeapi）：`business=YunBei&paymentMethod=4&digitalResources=[{"business":"YunBei","quantity":1,"skuID":<product.skuId>}]&ext={"sceneCode":"YB00102","eSource":<products[0].esource>,"price":<当前价>}&from=h5&checkToken=<风控 token>`。`skuId/eSource/price` 必须取 `home/core` 当前值（不同账号可能是「免费听歌时长24小时 688166012 / core_normal」或「黑胶SVIP升级天卡 684118651 / core_vip_svip」）。**`checkToken` 缺失或过期返回 `407 为保障交易安全，需重新验证您的身份信息`**——它等于 App 的 `X-antiCheatToken`（170 位 hex、一次性、由 App 安全 SDK 生成），Worker 暂无法生成，因此自动下单会被风控拦下；余额查询、广告领奖已线上实测到账。
+- **Cookie 注意**：KV 里扫码登录存的 Cookie 带 `os=pc`，走 XEAPI 时服务端会返回空包；`normalizeXeapiCookie()` 会把它归一化成 `os=android; appver=9.6.48`（KV 原值不改）。
+- **快进模式**：`stepNetease` 一次调用内最多连续推进 `MAX_STEPS_PER_CALL=8` 步（含 9s/8s `sleep`），一条广告 1 个 tick 跑完；`AD_GAIN_MIN_INTERVAL_MS=30s` 只用于防止同 tick 连点。
+- 任意阶段 `code=301` 判「Cookie 失效」并终止；其余异常记 warning 并降级到下一阶段；结果写入 KV `netease_state`（字段与旧版一致：`adGainCount/adGainAmount/dayVipCost/dayVipCoins/dayVipText/exchanged/exchangeCount/exchangeText` 等）。
+
 ---
 
 # 四、项目结构
@@ -343,13 +390,20 @@ python scripts/kglogin.py --remark 小号  # 自定义备注
 ```text
 src/
 ├── index.js            # 入口：HTTP 路由 + scheduled（唯一 tick cron → 推进队列）
-├── scheduler.js        # 队列调度器：每日计划到期判断、可暂停状态机（概念版/豪华 VIP）、每 10 分钟 tick（≤3 子请求）
+├── scheduler.js        # 队列调度器：每日计划到期判断、可暂停状态机（概念版/豪华 VIP）、每 5 分钟 tick（≤24 子请求）
 ├── coin.js             # 金币编排：批次 A/B 刷币、宝箱/餐补（到点直领）、金币兑换（可跨 tick 续跑）
 ├── checkin.js          # 概念版签到原始整轮实现（保留参考，Worker 实际走 scheduler 状态机）
 ├── svip.js             # 豪华 VIP 只读查询 svipQuery（/api/svip/status 用）
-├── store.js            # KV 读写（concept / std 两套账号池）
-├── pages.js            # 状态页（双板块）+ 扫码登录页（双卡片）
+├── store.js            # KV 读写（concept / std 两套账号池 + 网易云 netease_users / netease_state）
+├── pages.js            # 状态页（酷狗双板块 + 网易云云贝面板）+ 扫码登录页（三卡片）
 ├── qr-render.js        # 二维码 → SVG
+├── netease/
+│   ├── weapi.js        # WEAPI：纯 JS + WebCrypto AES-128-CBC 两次 + BigInt 原始 RSA + 登录 Cookie 提取
+│   ├── eapi.js         # EAPI：AES-128-ECB（WebCrypto 逐块模拟）+ md5 签名 + 响应解密（下单 /eapi/ordering/web/digital 用）
+│   ├── xeapi.js        # XEAPI：X25519 + HKDF-SHA256 + AES-128-GCM（S）、AES-256-ECB + 旋转混淆（C）、公钥申请与缓存
+│   ├── yunbei.js       # 云贝中心「免费听歌」：home/core、广告素材/上报/领奖、下单兑换
+│   ├── api.js          # 网易云旧接口封装：扫码/账号 / 余额 / VIP 到期（历史保留）
+│   └── task.js         # 网易云免费听歌状态机：listen → adGain(快进) → exchange → 下一阶段
 └── kugou/
     ├── config.js       # 平台参数（appid / 签名盐 / RSA 公钥 / AES key）
     ├── crypto.js       # 纯 JS MD5 + WebCrypto AES-256-CBC + BigInt RSA（无 node:crypto）
@@ -389,8 +443,8 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
 
 旧实现每条 cron 一次跑完整条流程（概念版 11+ 请求、豪华 VIP 12+ 请求、金币 A/B 各 30+ 请求、宝箱+餐补每 10 分钟 2~4 请求），单次调用 CPU 实测 20~63ms，超出免费版 10ms 上限。现在：
 
-- **只有 1 条 cron**：`1,11,21,31,41,51 * * * *` 每 10 分钟触发一次 `runTick`；每日计划（01:10 概念版 / 01:20 豪华 VIP + 金币 A / 02:40 金币 B）在 tick 里按北京时间判断到期后入队，`queue.plans` 保证每天只入队一次；手动触发仍写 `plan_manual`（带序号）
-- **tick**：每次读 `queue`（+ `plan_manual`），先应用到期计划，再处理到期的常驻任务（宝箱 → 餐补 → 兑换），然后推进后台任务（概念版 / 豪华 VIP 各 1 步；金币批次吃掉剩余预算），**总子请求数硬上限 3**
+- **只有 1 条 cron**：`1,6,11,16,21,26,31,36,41,46,51,56 * * * *` 每 5 分钟触发一次 `runTick`；每日计划（00:10 网易云免费听歌 / 01:10 概念版 / 01:20 豪华 VIP + 金币 A / 02:40 金币 B）在 tick 里按北京时间判断到期后入队，`queue.plans` 保证每天只入队一次；手动触发仍写 `plan_manual`（带序号）
+- **tick**：每次读 `queue`（+ `plan_manual`），先应用到期计划，再处理到期的常驻任务（宝箱 → 餐补 → 兑换），然后推进后台任务（概念版 / 豪华 VIP 各 1 步；网易云一次调用内快进多条步骤；金币批次吃掉剩余预算），**总子请求数硬上限 24**
 - **可暂停状态机**：
   - 概念版：`detail → refresh(仅周日) → listen → ad×8 → vipdetail`，每步 1 个请求，进度存 `queue.jobs[].cur`
   - 豪华 VIP：`info → detail → submit×5 → detail2 → exchange → confirm`，同样每步 1 个请求
@@ -399,7 +453,38 @@ wrangler.jsonc          # Worker 部署配置（KV 绑定 / cron / 兼容标志�
   - 餐补 1108：每小时查一次 info，发现 `state=0` 的时段就提交；预算不够时把目标记进 `pendingMealId` 下一 tick 直接提交
   - 兑换：`need` 标记 + 余额增量触发（`上次余额 + 今日新增金币 ≥ 下一个礼品价`），余额查询 / 礼品详情 / 兑换每步 1 个请求，跨 tick 续跑；**豪华 VIP 流程未结束时不会抢先兑 3518**
 - **防重复**：`queue.plans` 记录当天已应用的标记；`queue.svip.results` / `queue.concept.results` 记录当天结果；手动触发的任务在队列中已存在时不会重复入队，而是由本次调用优先推进
-- **手动触发**：跳过常驻任务，把本次 ≤3 个子请求全部给手动任务（概念版最多连推 3 步；豪华 VIP 推进 1 步后剩余预算给金币批次 A），其余步骤由后续 tick 续跑
+- **手动触发**：跳过常驻任务，把本次预算全部给手动任务（概念版最多连推 3 步；豪华 VIP 推进 1 步后剩余预算给金币批次 A；网易云免费听歌在快进模式下一次可跑完一条广告，等待期间不耗预算）
+- **网易云免费听歌**：`queue.netease.results` 记录当天结果，`queue.plans.netease` 保证每天只入队一次；job 类型 `netease`，状态机 `listen → adGain → exchange → 下一阶段`；快进模式单次调用最多 `MAX_STEPS_PER_CALL=8` 步（一条广告 = `request/start/click/video/claim/verify` 7 步，含 9s/8s 等待）；Cookie 失效（`code=301`）立即结束该账号并写入失败原因，其余阶段异常只记 warning 并继续
+
+### 网易云 EAPI 加密（`src/netease/eapi.js`）
+
+- 兑换接口只接受 EAPI：`json = JSON.stringify(params)`，`sign = md5("nobody" + "/api/..." + "use" + json + "md5forencrypt")`，明文 `path + "-36cd479b6b5-" + json + "-36cd479b6b5-" + sign`，AES-128-ECB（key `e82ckenh8dichen8`）后转大写 HEX 作为 `params` 表单发送；请求体带 `e_r: true` 时响应也是 AES-128-ECB 密文（原始字节），需解密后再 JSON.parse。
+- WebCrypto 没有 AES-ECB：加密用 AES-CBC + 全零 IV 逐块取前 16 字节（等价 `E(block)`）；解密用「合法 0x01 尾块」技巧让 AES-CBC 返回 `D(block)`，无需 `nodejs_compat`。
+
+### 网易云 XEAPI 加密（`src/netease/xeapi.js`）
+
+`interface3.music.163.com/xeapi/...` 的业务请求体是 `C=…&S=…&R=…` 三个 base64 字段，由 App 的 `libAegisSDK.so`（9.6.48）生成。反编译 + 真机 Frida hook 后已完全用 WebCrypto 复刻：
+
+- **公钥**：`POST /api/gorilla/anti/crawler/security/key/get`，`signature = HMAC-SHA256(xeapiSignKey, timestamp + nonce)`，`encryptedData` 用静态 AES-256-ECB 密钥解密得到 `{ publicKey(X25519, 32B), version, sk }`；进程内缓存 5 分钟（省一半子请求）。
+- **动态密钥**：每次请求 16 字节随机数 → 32 位小写 hex ASCII（32 字节）作为 AES-256 动态密钥。
+- **C**：`AES-256-ECB(静态密钥, 明文 JSON)` → 16 字节随机前缀 `rnd` 循环 XOR → 按 `rnd[0] & 0x0f` 左旋 → 再 `AES-256-ECB(动态密钥)` → base64url。
+- **S**：X25519 ECDH → HKDF-SHA256（**salt = 32 字节全零，IKM = 共享密钥，info = 临时公钥 ‖ 0x01**）取前 16 字节 → AES-128-GCM（12B IV，无 AAD）加密 `base64(动态密钥)|os|sk` → `临时公钥(32) ‖ IV(12) ‖ 密文+tag`。
+- **R**：`AES-256-ECB(静态密钥, "<version>|<sessionId>")`（sessionId 来自上一响应头 `x-encr-ssid`）。
+- **响应**：AES-128-ECB（`e82ckenh8dichen8`）+ 可选 gzip；`xeapiPostApp()` 负责 App 风格编码（`content` 用 `encodeURIComponent`，JSON 里的 `/` 转义为 `\/`，否则 `ad/get` 等接口返回 400）与 gzip 解压。
+- **明文结构**：`{"content":"<urlencoded 表单>","queryString":"…&e_r=true"}`；`R` 里的 sessionId 可留空（首次请求），后续从响应头 `x-encr-ssid` 取。
+
+### 网易云 WEAPI 加密（`src/netease/weapi.js`）
+
+- 请求参数：JSON → AES-128-CBC（预设 key `0CoJUm6Qyw8W8jud`）→ 再 AES-128-CBC（随机 16 位 secKey）→ `params`；secKey 倒序按大端整数做原始 RSA 模幂（指数 65537，1024-bit modulus）→ 256 位 hex `encSecKey`
+- 全程 WebCrypto + BigInt，无 `node:crypto`、无需 `nodejs_compat`；测试用固定 secKey 与 Node `crypto` 参考实现逐字节比对
+- `/probe` 增加 `tests.weapi` 固定向量自检；线上可在 `/login` 用网易云音乐 APP 扫码登录后，到状态页点「立即执行（网易云云贝）」验证真实接口
+- `weapiRequest(path, data, cookie, opts)` 支持 `opts.host` 白名单：默认 `music.163.com`，可选 `interface.music.163.com`（Origin/Referer 仍保持 `https://music.163.com`）
+
+### 网易云云贝状态字段
+
+- KV `netease_users`：`[{ uid, cookie, nickname, addedAt }]`；`cookie` 仅在服务端参与请求，不进入页面/日志/状态。
+- KV `netease_state`：`{ date, results: [{ id, nickname, status, adGainCount, adGainAmount, adGainText, balance, blockBalance, balanceKnown, dayVipCost, dayVipCoins, dayVipText, exchanged, exchangeText, warnings, error, logs }], summary: { total, success, fail, adGainCount, adGainAmount, exchanged, balance, balanceKnown }, finishedAt, trigger }`；`id` 为 `md5("netease:" + uid)` 前 12 位，用于删除与前端展示。
+- `code=301` → 「Cookie失效」，提示重新扫码登录；其余阶段失败只记 warning，不阻断当天流程。
 
 ### 平台参数（`src/kugou/config.js` / `scripts/kgcoin.py` 已对齐）
 
@@ -458,9 +543,9 @@ Worker 内置版金币任务，和豪华 VIP 共用网关与签名（`request()`
 
 | 项目 | 免费版上限 | 本 Worker 用量（单账号） |
 |---|---|---|
-| 每次调用 CPU | 10ms | tick 单次 JS 执行 ≤3 个子请求（Node 模拟峰值 ~2.5ms，稳态 0.1~0.4ms） |
-| 每次调用子请求 | 50 | **硬上限 3**（全天峰值 = 3） |
-| 每天子请求 | 不限（按调用计） | 约 152 个（144 次 tick） |
+| 每次调用 CPU | 10ms | tick 单次 JS 执行 ≤24 个子请求（网易云快进模式一条广告约 7 步 + 17s 等待，等待不耗 CPU） |
+| 每次调用子请求 | 50 | **硬上限 24**（一条广告约 8 次 fetch，含公钥缓存） |
+| 每天子请求 | 不限（按调用计） | 约 300 个（288 次 tick，每 5 分钟） |
 | KV 写 | 1000/天 | 约 104 次/天（queue 1 次 + 金币状态按需 1 次） |
 | KV 读 | 100k/天 | 约 720 次/天（每 tick 5 次：queue + plan_manual + 两套账号池 + 金币状态） |
 | cron 条数 | 5 条/账号 | **1 条**（本账号共 2 条：kgcheckin 1 + workbuddy 1 → 2/5） |
@@ -475,7 +560,11 @@ Worker 内置版金币任务，和豪华 VIP 共用网关与签名（`request()`
 
 ```bash
 npm run dev        # http://127.0.0.1:8787
-curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
+curl -X POST 'http://127.0.0.1:8787/api/qr?type=netease' # 生成网易云扫码二维码
+curl 'http://127.0.0.1:8787/probe'                     # 加密自检（含 WEAPI 固定向量）
+npm test           # WEAPI 对照 + 网易云免费听歌状态机（含快进/兑换/风控兜底）+ 扫码登录离线测试
+node verify-sim.mjs 2   # 原有酷狗整日模拟回归
+npm run build:standalone   # 重新生成 standalone/index.js（wrangler dry-run 打包）
 ```
 
 本地 KV 数据在 `.wrangler/state/`，已被 gitignore。
@@ -486,8 +575,11 @@ curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
 
 # 七、常见问题
 
-**Q：为什么 `/login` 要扫两次码？**
-概念版 VIP 和豪华 VIP 在两个不同客户端里，Worker 用两套账号池分别记录（`userinfo` / `userinfo_std`），互不干扰：概念版卡片用【酷狗概念版 APP】扫，豪华 VIP 卡片用【酷狗音乐 APP】扫。扫错卡片会提示「类型不匹配」，重新生成即可。
+**Q：为什么 `/login` 要扫多次码？**
+概念版 VIP、豪华 VIP、网易云云贝分别对应三套独立账号池（`userinfo` / `userinfo_std` / `netease_users`），互不干扰：概念版卡片用【酷狗概念版 APP】扫，豪华 VIP 卡片用【酷狗音乐 APP】扫，网易云卡片用【网易云音乐 APP】扫。扫错卡片会提示「类型不匹配」，重新生成即可。
+
+**Q：网易云账号怎么添加？Cookie 失效怎么办？**
+打开 `/login`，用【网易云音乐 APP】扫描「网易云音乐 · 云贝」卡片二维码并在手机上确认即可，无需手动复制 Cookie。若日志提示 `Cookie 已失效（code=301）`，回到 `/login` 重新扫码；重复扫码同一账号会更新 KV 里的登录态，不影响其它账号。
 
 **Q：不扫「酷狗音乐」那张卡，豪华 VIP 还能领吗？**
 能。`userinfo_std` 为空时会自动回退到概念版账号池（同一个酷狗账号的 token 也能读标准版接口）。状态页会标注「回退概念版账号池」；想两套完全隔离时，再用酷狗音乐 APP 扫一次即可切换。
@@ -496,13 +588,19 @@ curl -X POST 'http://127.0.0.1:8787/api/qr?type=std'   # 生成二维码
 5 档任务每档 1000 币，攒满 5000 币才兑换 1 天。中途失败会保留已完成的档位，第二天接着做；「跳过」通常是周上限、账号上限或兑换间隔未到，日志里会写明原因。
 
 **Q：为什么点了「立即领取」只跑了一小会儿？**
-免费版每次调用只有 10ms CPU，手动触发一次最多推进 3 个子请求（流式日志会写明「本次已推进 N 个子请求」），剩余步骤由每 10 分钟一次的 tick 自动续跑。不用一直开着页面，稍后刷新状态页即可。
+手动触发只推进当前这一步（流式日志会写明「本次已推进 N 个子请求」），剩余步骤由每 5 分钟一次的 tick 自动续跑；网易云任务开了快进模式，一次调用能跑完整条广告（约 19 秒），不用一直开着页面，稍后刷新状态页即可。
+
+**Q：网易云现在每天都做什么？**
+只做云贝中心「全天免费听歌」这一条线：`home/core` 读余额/商品价/广告入口 → 云贝不足时自动看「赚云贝」激励视频（一条约 19 秒，+600~1400 云贝）→ 余额够当前价（如 4500）时下单兑换 1 天 → 下一阶段（价格变 8000…）继续，最多 6 轮。签到、连签、任务领奖、看视频得云贝、浏览会员中心、社交互动/抽奖全部已移除。
+
+**Q：每天能攒多少云贝？自动兑换能成吗？**
+「赚云贝」一条广告实测 +600~1400 云贝（`yunbeiAdInfo.amount` 动态），3~4 条够 4500，每天有广告次数上限（`limit=true` 即「今日广告已达上限」）。广告领奖（`ad/get → start → click → video → rights/gain`）已用 Worker 实测到账；**自动下单兑换目前会被风控拦下**：`/eapi/ordering/web/digital` 需要 App 安全 SDK 生成的 `checkToken`（= `X-antiCheatToken`，170 位 hex，一次性），缺失返回 `407 需重新验证您的身份信息`。云贝够时在 App 里点一次「立即兑换 → 确认」即可（兑换后 `home/core` 的 `price/skuId/eSource` 会切到下一档）。
 
 **Q：每天什么时候跑完？**
-01:10 起概念版签到、01:20 起豪华 VIP + 金币批次 A、02:40 起金币批次 B，都由 tick 分步推进：单账号约 09:00 前全部完成，宝箱 / 餐补按到点时间全天进行。可到 Cloudflare 面板 → Workers → kgcheckin → Logs 查看每次 tick 的日志。
+00:10 起网易云免费听歌（`home/core` → 赚云贝广告 → 兑换）、01:10 起概念版签到、01:20 起豪华 VIP + 金币批次 A、02:40 起金币批次 B，都由每 5 分钟一次的 tick 分步推进（网易云快进模式一条广告 1 个 tick）；宝箱 / 餐补按到点时间全天进行。可到 Cloudflare 面板 → Workers → kgcheckin → Logs 查看每次 tick 的日志。
 
 **Q：之前能跑通，为什么要改成队列？**
-旧版一条 cron 里连续打几十个请求，单次 CPU 实测 20~63ms，超过免费版 10ms 上限（超了会被 1102 终止，表现为任务随机漏跑）。现在每次调用最多 3 个子请求，进度全部落 KV，跨 tick 续跑，额度上更稳。
+旧版一条 cron 里连续打几十个请求，单次 CPU 实测 20~63ms，超过免费版 10ms 上限（超了会被 1102 终止，表现为任务随机漏跑）。现在每次调用最多 24 个子请求（网易云快进模式一条广告约 8 次 fetch + 17s 等待），进度全部落 KV，跨 tick 续跑，额度上更稳。
 
 **Q：同一个酷狗账号概念版和豪华 VIP 都加，会冲突吗？**
 不会。两边是不同 KV key、不同账号池、不同接口（同一条 tick cron 按北京时间分别推进）；同一个账号也可以既签到又领豪华 VIP。

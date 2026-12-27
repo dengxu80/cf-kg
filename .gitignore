@@ -36,3 +36,6 @@ standalone/README.md
 scripts/kg_login_qr.png
 qr_session.json
 kg_account.txt
+
+# 本地抓包/逆向临时产物（Cookie、APK、日志等，勿提交）
+.capture/

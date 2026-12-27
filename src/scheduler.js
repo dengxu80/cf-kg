@@ -3,11 +3,12 @@
 // 背景（Workers 免费版）：每次调用只有 10ms CPU、最多 50 个子请求、KV 每天 1000 次写、账号级 5 条 cron。
 // 旧实现一条 cron 里连续打几十个子请求，CPU 直接 20~60ms。现在只保留 1 条 cron：
 //   - 每 10 分钟一次 tick（1,11,21,31,41,51 * * * *），最多执行 3 个子请求
-//   - 每天的概念版（01:10）/ 豪华 VIP + 金币 A（01:20）/ 金币 B（02:40）计划由 tick 按北京时间判断到期后入队，
-//     等价于原来 3 条定点 cron，但不再占用 cron 额度（账号只用了 2/5 条：本 Worker 1 条 + workbuddy 1 条）
-//   - 所有流程进度/游标落在 KV（queue / coin_state(_std) / state(_std)），可跨 tick 续跑
+//   - 每天的网易云云贝（00:10）/ 概念版（01:10）/ 豪华 VIP + 金币 A（01:20）/ 金币 B（02:40）计划由 tick 按北京时间判断到期后入队，
+//     等价于原来多条定点 cron，但不再占用 cron 额度（账号只用了 2/5 条：本 Worker 1 条 + workbuddy 1 条）
+//   - 所有流程进度/游标落在 KV（queue / coin_state(_std) / state(_std) / netease_state），可跨 tick 续跑
 //
 // 队列 job 类型：
+//   netease  网易云云贝（多阶段状态机，每步 1 个子请求；等待/冷却不耗预算）
 //   concept  概念版签到（1 个子请求一步：验 token → 周日刷新 → 听歌 → 广告×8 → VIP 到期）
 //   svip     豪华 VIP（1 个子请求一步：task/info → 礼品详情 → submit×N → 复查 → 兑换 → 确认）
 //   farm     金币批次 A/B（复用 runCoinFarm，每次把剩余预算花完）
@@ -15,7 +16,15 @@
 //   meal     餐补 1108（常驻，每小时查一次 info）
 //   exchange 兑换豪华 VIP（常驻，余额/金币够了才发起新一轮尝试）
 import { beijingDate } from './checkin.js';
-import { getUsers, getCoinState, saveCoinState, saveState } from './store.js';
+import {
+  getUsers,
+  getCoinState,
+  saveCoinState,
+  saveState,
+  getNeteaseUsers,
+  saveNeteaseState,
+} from './store.js';
+import { makeNeteaseJob, neteaseOpaqueId, stepNetease } from './netease/task.js';
 import {
   runCoinFarm,
   runChest,
@@ -48,14 +57,14 @@ import {
 } from './kugou/endpoints.js';
 
 /** 调度队列的 cron 表达式（需与 wrangler.jsonc 保持一致） */
-export const TICK_CRON = '1,11,21,31,41,51 * * * *';
+export const TICK_CRON = '1,6,11,16,21,26,31,36,41,46,51,56 * * * *';
 /** 每次 tick 最多消耗的子请求数（10ms CPU 下留足余量） */
-export const TICK_SUBREQ_LIMIT = 3;
+export const TICK_SUBREQ_LIMIT = 24;
 
 const QUEUE_KEY = 'queue';
 const MANUAL_PLAN_KEY = 'plan_manual';
-// 每日计划的北京时间（当天第几分钟）：概念版 01:10、豪华 VIP + 金币 A 01:20、金币 B 02:40
-const PLAN_AT_MIN = { concept: 70, svip: 80, coinb: 160 };
+// 每日计划的北京时间（当天第几分钟）：网易云云贝 00:10、概念版 01:10、豪华 VIP + 金币 A 01:20、金币 B 02:40
+const PLAN_AT_MIN = { netease: 10, concept: 70, svip: 80, coinb: 160 };
 // 队列刚建立（新的一天 / 新部署）时，计划时间已过去超过这个分钟数就不再补跑当天计划（避免中午部署把当天任务重跑一遍）
 const FRESH_SKIP_GRACE_MIN = 30;
 const RECURRING = ['chest', 'meal', 'exchange'];
@@ -643,6 +652,7 @@ function newQueue(date) {
     jobs: [],
     svip: { results: {} },
     concept: { results: {}, order: [] },
+    netease: { results: {}, order: [] },
   };
 }
 
@@ -656,6 +666,9 @@ function normalizeQueue(q) {
   if (!q.concept || typeof q.concept !== 'object') q.concept = { results: {}, order: [] };
   if (!q.concept.results || typeof q.concept.results !== 'object') q.concept.results = {};
   if (!Array.isArray(q.concept.order)) q.concept.order = [];
+  if (!q.netease || typeof q.netease !== 'object') q.netease = { results: {}, order: [] };
+  if (!q.netease.results || typeof q.netease.results !== 'object') q.netease.results = {};
+  if (!Array.isArray(q.netease.order)) q.netease.order = [];
 }
 
 function removeJob(q, job) {
@@ -793,11 +806,51 @@ async function writeStdState(env, q, coinState, kind, users, trigger) {
   );
 }
 
+/** 网易云云贝结果写回状态页用的 netease_state */
+async function writeNeteaseState(env, q, trigger) {
+  const results = [];
+  const order = Array.isArray(q.netease?.order) && q.netease.order.length
+    ? q.netease.order
+    : Object.keys(q.netease?.results || {});
+  for (const uid of order) {
+    const r = q.netease.results[String(uid)];
+    if (r) results.push(r);
+  }
+  const success = results.filter((r) => r.status === '成功').length;
+  const fail = results.filter((r) => r.status === '失败').length;
+  const adGainCount = results.reduce((sum, r) => sum + (Number(r.adGainCount) || 0), 0);
+  const adGainAmount = results.reduce((sum, r) => sum + (Number(r.adGainAmount) || 0), 0);
+  const exchanged = results.filter((r) => r.exchanged === true).length;
+  const exchangeDays = results.reduce((sum, r) => sum + (Number(r.exchangeCount) || 0), 0);
+  const balanceKnown = results.some((r) => r.balanceKnown);
+  const balance = results.reduce(
+    (sum, r) => sum + (r.balanceKnown && r.balance != null ? Number(r.balance) || 0 : 0),
+    0
+  );
+  await saveNeteaseState(env.KG_KV, {
+    date: q.date,
+    results,
+    summary: {
+      total: results.length,
+      success,
+      fail,
+      adGainCount,
+      adGainAmount,
+      exchanged,
+      exchangeDays,
+      balance,
+      balanceKnown,
+    },
+    finishedAt: Date.now(),
+    trigger: trigger || 'cron',
+  });
+}
+
 /* ─────────────── 核心：每 10 分钟 tick ─────────────── */
 
 /**
  * @param {object} env
- * @param {{budget?: number, manual?: {date: string, seq: number, type: 'concept'|'std'}, onLog?: (m: string) => void}} opts
+ * @param {{budget?: number, manual?: {date: string, seq: number, type: 'concept'|'std'|'netease'}, onLog?: (m: string) => void}} opts
  */
 export async function runTick(env, opts = {}) {
   const kv = env.KG_KV;
@@ -858,6 +911,16 @@ export async function runTick(env, opts = {}) {
     return coinStates[kind];
   }
 
+  let neteaseUsersCache = null;
+  async function neteaseUsersOf() {
+    if (!neteaseUsersCache) neteaseUsersCache = await getNeteaseUsers(kv);
+    return neteaseUsersCache;
+  }
+  async function neteaseUserOf(uid) {
+    const list = await neteaseUsersOf();
+    return list.find((u) => String(u.uid) === String(uid)) || null;
+  }
+
   // 当前「酷狗音乐」账号池：优先 std，空时回退 concept
   const stdUsers = await usersOf('std');
   const listKind = stdUsers.length > 0 ? 'std' : 'concept';
@@ -873,6 +936,23 @@ export async function runTick(env, opts = {}) {
     (!pM || Number(opts.manual.seq) > Number(pM.seq || 0))
   ) {
     pM = opts.manual;
+  }
+
+  // 00:10 起：网易云云贝签到 + 今日云贝
+  if (dueMin >= PLAN_AT_MIN.netease && q.plans.netease !== date) {
+    const nusers = await neteaseUsersOf();
+    if (nusers.length) {
+      q.netease.order = nusers.map((u) => String(u.uid));
+      for (const u of nusers) {
+        const uid = String(u.uid);
+        if (q.netease.results[uid]) continue;
+        const active = q.jobs.some((j) => j.type === 'netease' && String(j.uid) === uid);
+        if (active) continue;
+        q.jobs.push(makeNeteaseJob(u, 'cron'));
+      }
+    }
+    q.plans.netease = date;
+    qDirty = true;
   }
 
   // 01:10 起：概念版签到
@@ -917,8 +997,23 @@ export async function runTick(env, opts = {}) {
   if (pM && pM.date === date && Number(pM.seq) > q.manualSeq) {
     q.manualSeq = Number(pM.seq);
     const seq = Number(pM.seq);
-    const type = pM.type === 'std' ? 'std' : 'concept';
-    if (type === 'concept') {
+    const type = pM.type === 'std' ? 'std' : pM.type === 'netease' ? 'netease' : 'concept';
+    if (type === 'netease') {
+      const users = await neteaseUsersOf();
+      if (users.length) q.netease.order = users.map((u) => String(u.uid));
+      for (const u of users) {
+        const uid = String(u.uid);
+        const active = q.jobs.find((j) => j.type === 'netease' && String(j.uid) === uid);
+        if (active) {
+          manualIds.add(active.id);
+        } else {
+          const job = makeNeteaseJob(u, 'manual', seq);
+          q.jobs.unshift(job);
+          manualIds.add(job.id);
+        }
+      }
+      if (users.length) push(`[队列] 手动触发网易云云贝签到（${users.length} 个账号）`);
+    } else if (type === 'concept') {
       const users = await usersOf('concept');
       q.concept.order = users.map((u) => String(u.userid));
       for (const u of users) {
@@ -1049,7 +1144,7 @@ export async function runTick(env, opts = {}) {
   // 不碰其它定时任务；新入队的手动任务（trigger=manual）排在前面
   const manualFirst = (a, b) => (b.trigger === 'manual' ? 1 : 0) - (a.trigger === 'manual' ? 1 : 0);
   const slowJobs = q.jobs
-    .filter((j) => j.type === 'concept' || j.type === 'svip')
+    .filter((j) => j.type === 'netease' || j.type === 'concept' || j.type === 'svip')
     .filter((j) => !manualMode || manualIds.has(j.id))
     .sort(manualFirst);
   const farmJobs = q.jobs
@@ -1061,6 +1156,64 @@ export async function runTick(env, opts = {}) {
   let bgRan = false;
 
   async function runBackgroundJob(job) {
+    if (job.type === 'netease') {
+      const nuser = await neteaseUserOf(job.uid);
+      if (!nuser) {
+        removeJob(q, job);
+        qDirty = true;
+        if (!q.jobs.some((j) => j.type === 'netease')) await writeNeteaseState(env, q, job.trigger);
+        return;
+      }
+      try {
+        const r = await stepNetease(job, nuser, budget);
+        qDirty = true;
+        if (r.done) {
+          removeJob(q, job);
+          q.netease.results[String(job.uid)] = r.result;
+          const parts = [`[网易云] ${r.result.nickname} ${r.result.status}`];
+          if (r.result.adGainText) parts.push(`广告:${r.result.adGainText}`);
+          if (r.result.dayVipText) parts.push(`天卡:${r.result.dayVipText}`);
+          if (r.result.exchangeText) parts.push(`兑换:${r.result.exchangeText}`);
+          if (r.result.balanceKnown) parts.push(`余额:${r.result.balance}`);
+          if (r.result.error) parts.push(r.result.error);
+          else if (Array.isArray(r.result.warnings) && r.result.warnings.length) {
+            parts.push(`注意:${r.result.warnings.join('；')}`);
+          }
+          push(parts.join(' '));
+          await writeNeteaseState(env, q, job.trigger);
+        }
+      } catch (e) {
+        // 状态机内部已兜底接口错误；这里处理不可预期异常，避免 job 卡死
+        removeJob(q, job);
+        qDirty = true;
+        const cur = job.cur || {};
+        const msg = `流程异常: ${e?.message || e}`;
+        q.netease.results[String(job.uid)] = {
+          id: neteaseOpaqueId(job.uid),
+          nickname: cur.nickname || maskIdentifier(job.uid),
+          status: '失败',
+          adGainCount: Number(cur.adGain?.count) || 0,
+          adGainAmount: Number(cur.adGain?.amountTotal) || 0,
+          adGainText: cur.adGainText || '',
+          balance: cur.balanceKnown ? cur.balance ?? null : null,
+          blockBalance: cur.balanceKnown ? cur.blockBalance ?? null : null,
+          balanceKnown: !!cur.balanceKnown,
+          dayVipCost: cur.dayVip?.cost ?? null,
+          dayVipCoins: cur.dayVip?.coins ?? null,
+          dayVipText: cur.dayVipText || '',
+          exchanged: cur.exchangedAny === true,
+          exchangeCount: Number(cur.exchangeCount) || 0,
+          exchangeText: cur.exchangeText || '',
+          warnings: Array.isArray(cur.warnings) ? cur.warnings : [],
+          error: msg,
+          logs: Array.isArray(cur.logs) ? cur.logs : [],
+        };
+        push(`[netease] 账号 ${maskIdentifier(job.uid)} ${msg}`);
+        await writeNeteaseState(env, q, job.trigger);
+      }
+      return;
+    }
+
     const user = await userOf(job.kind, job.uid);
     if (!user) {
       removeJob(q, job);
@@ -1198,7 +1351,7 @@ export async function runTick(env, opts = {}) {
 export async function markManualPlan(env, type) {
   const date = beijingDate();
   const seq = Date.now();
-  const planType = type === 'std' ? 'std' : 'concept';
+  const planType = type === 'std' ? 'std' : type === 'netease' ? 'netease' : 'concept';
   await env.KG_KV.put(MANUAL_PLAN_KEY, JSON.stringify({ date, seq, type: planType }));
   return { date, seq, type: planType };
 }

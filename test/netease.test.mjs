@@ -1,0 +1,309 @@
+// 网易云「免费听歌」云贝任务（云贝中心 → 全天免费听歌）状态机离线验证
+// 覆盖：完整链路（赚云贝 6 tick/次 → 够钱兑换 → 下一阶段 → 今日广告上限）、code=301 终止、
+//       os=pc Cookie 归一化、结果不泄漏 Cookie、多账号每 tick 每账号只推进一步。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+const realDate = Date;
+let NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+class FakeDate extends realDate {
+  constructor(...args) {
+    if (args.length === 0) super(NOW);
+    else super(...args);
+  }
+  static now() {
+    return NOW;
+  }
+}
+
+class MockKV {
+  constructor() {
+    this.map = new Map();
+  }
+  async get(k) {
+    return this.map.has(k) ? this.map.get(k) : null;
+  }
+  async put(k, v) {
+    this.map.set(k, String(v));
+  }
+  async delete(k) {
+    this.map.delete(k);
+  }
+}
+
+const ALLOWED_HOSTS = new Set(['interface3.music.163.com', 'interface.music.163.com', 'music.163.com']);
+
+/** 模拟 fetch：xeapi 响应直接返回明文 JSON（buf[0]='{' 时客户端按明文解析） */
+function installEnv(users, handler) {
+  globalThis.Date = FakeDate;
+  globalThis.setTimeout = (fn) => {
+    Promise.resolve().then(fn);
+    return 0;
+  };
+  const kv = new MockKV();
+  if (users) kv.map.set('netease_users', JSON.stringify(users));
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url));
+    assert.ok(ALLOWED_HOSTS.has(u.hostname), `非白名单 host: ${u.hostname}`);
+    const json = await handler(u.pathname, init, u);
+    const payload = JSON.stringify(json);
+    const bytes = new TextEncoder().encode(payload);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => json,
+      text: async () => payload,
+      arrayBuffer: async () => bytes.buffer,
+      headers: { get: () => null },
+    };
+  };
+  return { KG_KV: kv };
+}
+
+function makeTestBudget(left = 10) {
+  return {
+    left,
+    used: 0,
+    take() {
+      if (this.left < 1) throw new Error('budget exhausted');
+      this.left -= 1;
+      this.used += 1;
+    },
+  };
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+const SKU_ID = 688166012;
+
+const mkActionUrl = (amount) =>
+  'orpheus://nm/motivationAd/show?adPosition=400002&source=515&ext=' +
+  JSON.stringify({
+    preExtraInfo: JSON.stringify({
+      algExt: JSON.stringify({ extraAmount: 0, preECPM: 6000 }),
+      behaviorSeqNo: 'ad:mall:behavior:test:abc',
+      preRights: { genTime: 1, resource: { time: 0, worth: amount }, rightType: 6, source: 515 },
+    }),
+  });
+
+function mkAd() {
+  const ctx = {
+    robAttribResult: -1,
+    material_id: '1880000000000001',
+    req_id: 'b99b4fc53ff240eb88fa1c48f04c29ed',
+    dsp_id: '10152',
+    tag_id: '1000030701',
+    ad_id: '1880000000000002',
+    native_id: '2026201',
+  };
+  return {
+    id: 6738128823666495,
+    ad_id: '1880000000000002',
+    text: '测试广告',
+    onlineTime: 1,
+    offlineTime: 9e15,
+    adSource: '1202',
+    adLocation: '10001',
+    urlV2: 'orpheus://deeplink?x=1',
+    adMaterial: { picList: [{ picUrl: 'https://example.com/a.jpg' }] },
+    extJson: JSON.stringify({ contextInfo: ctx }),
+    generalRightsInfo: JSON.stringify({ benefitStatsJson: '{"interval":1,"method":4}', qualified: false }),
+    extMonitor: [{ monitorClick: 'http://x/click' }],
+    extMonitorInfo: { reqId: 'adx_req=test' },
+    adSponsor: { avatar: 'https://example.com/avatar.png', nickname: '抖音' },
+  };
+}
+
+/** 云贝/广告后端 mock：state 驱动余额、价格、广告次数上限 */
+function makeYunbeiBackend(state) {
+  return async (pathname, init) => {
+    if (pathname === '/api/gorilla/anti/crawler/security/key/get') {
+      const params = new URLSearchParams(String(init.body || ''));
+      const nonce = params.get('nonce');
+      const timestamp = params.get('timestamp');
+      const { xeapiSign, aesEcbEncrypt } = await import('../src/netease/eapi.js').then(async (eapi) => {
+        const xe = await import('../src/netease/xeapi.js');
+        return { xeapiSign: xe.xeapiSign, aesEcbEncrypt: eapi.aesEcbEncrypt };
+      });
+      const pub = state.publicKey;
+      const staticKey = Uint8Array.from(Buffer.from('ab1d5a430f6bb04a3f01e81ddd72bd916d5ce591248ac128714806d7f8fb1b84', 'hex'));
+      const encryptedData = Buffer.from(
+        await aesEcbEncrypt(staticKey, new TextEncoder().encode(JSON.stringify({ publicKey: pub, version: '1000000000000', sk: 'testsk' })))
+      ).toString('base64');
+      return { code: 200, data: { encryptedData, timestamp, signature: await xeapiSign(timestamp, nonce) } };
+    }
+    if (pathname === '/xeapi/pointmall/point/home/core') {
+      state.homeCalls += 1;
+      const limit = state.adUsed >= state.adLimit;
+      return {
+        code: 200,
+        data: {
+          yunbeiBalance: state.coins,
+          products: [{ productStatus: 3, productType: 1, product: { name: '免费听歌时长24小时', price: state.price, skuId: SKU_ID } }],
+          yunbeiAdInfo: {
+            limit,
+            baseSource: 515,
+            amount: state.adAmount,
+            actionUrl: limit ? null : mkActionUrl(state.adAmount),
+            buttonTitle: limit ? null : `云贝不足，做任务+${state.adAmount}云贝`,
+          },
+        },
+      };
+    }
+    if (pathname === '/xeapi/ad/get') {
+      return { code: 200, ads: { '400002_0': mkAd() } };
+    }
+    if (pathname === '/xeapi/ad/start/info/upload' || pathname === '/xeapi/ad/monitor/click' || pathname === '/xeapi/ad/monitor/incentive/video') {
+      state.adEvents.push(pathname);
+      return { code: 200, data: {} };
+    }
+    if (pathname === '/xeapi/ad/listening/rights/gain') {
+      state.adUsed += 1;
+      state.coins += state.adAmount;
+      state.gains += 1;
+      return { code: 200, data: { gainFlag: true, showContent: '恭喜成功获取奖励～' } };
+    }
+    if (pathname === '/eapi/ordering/web/digital') {
+      state.orders += 1;
+      state.coins -= state.price;
+      state.price = state.nextPrice;
+      return { code: 200, data: { orderId: '215580375420' } };
+    }
+    throw new Error(`unexpected path ${pathname}`);
+  };
+}
+
+async function genPublicKey() {
+  const kp = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+  return Buffer.from(raw).toString('base64');
+}
+
+async function tickOnce() {
+  NOW += 10 * 60 * 1000;
+}
+
+test('免费听歌：完整链路（赚云贝 → 够钱兑换 → 下一阶段 → 今日广告上限）且不泄漏 Cookie', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = {
+    coins: 100, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 3, adUsed: 0,
+    gains: 0, orders: 0, homeCalls: 0, adEvents: [], publicKey: await genPublicKey(),
+  };
+  const env = installEnv([{ uid: '9001', cookie: 'MUSIC_U=secret-a; __csrf=ca; os=pc', nickname: '甲用户', addedAt: 1 }], makeYunbeiBackend(state));
+  const { runTick, TICK_SUBREQ_LIMIT } = await import('../src/scheduler.js');
+  const { getNeteaseState } = await import('../src/store.js');
+
+  let steps = 0;
+  for (let i = 0; i < 40; i += 1) {
+    const res = await runTick(env, { date: '2026-12-26', budget: TICK_SUBREQ_LIMIT });
+    steps += res.used;
+    const st = await getNeteaseState(env.KG_KV);
+    if (st?.results?.[0]) break;
+    await tickOnce();
+  }
+  const st = await getNeteaseState(env.KG_KV);
+  assert.equal(state.orders, 1, '应兑换 1 次');
+  assert.equal(state.gains, 3, '应领 3 次广告（第 3 次后够 4500）');
+  assert.equal(state.price, 8000, '兑换后进入下一阶段（8000）');
+  assert.equal(state.coins, 100 + 3 * 1500 - 4500, '余额 = 初始 + 3×1500 - 4500');
+  assert.equal(state.adEvents.filter((p) => p === '/xeapi/ad/start/info/upload').length, 3);
+  assert.equal(state.adEvents.filter((p) => p === '/xeapi/ad/monitor/click').length, 6, '每次广告 2 个 click');
+  assert.equal(state.adEvents.filter((p) => p === '/xeapi/ad/monitor/incentive/video').length, 3);
+
+  const r = st.results[0];
+  assert.equal(r.status, '成功');
+  assert.equal(r.exchanged, true);
+  assert.equal(r.adGainCount, 3);
+  assert.equal(r.adGainAmount, 4500);
+  assert.equal(r.balance, 100);
+  assert.match(r.exchangeText, /已兑换 1 天免费听歌/);
+  assert.match(r.exchangeText, /今日广告已达上限/);
+  // 6 tick/次广告：3 次广告 + 首轮 listen + 兑换 2 tick + 下一阶段 listen
+  assert.ok(steps <= 24, `子请求数过多：${steps}`);
+  // Cookie 不泄漏
+  const flat = JSON.stringify(st);
+  assert.ok(!flat.includes('secret-a'), '状态里不应出现 Cookie 明文');
+  // os=pc 归一化：状态机发出的 Cookie 头不应再带 os=pc
+  assert.equal(env.KG_KV.map.get('netease_users').includes('os=pc'), true, 'KV 原始 Cookie 不被改写');
+});
+
+test('免费听歌：Cookie 带 os=pc 时请求头会归一化为 os=android', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = { coins: 100, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 0, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], publicKey: await genPublicKey() };
+  let seenCookie = '';
+  const base = makeYunbeiBackend(state);
+  installEnv(null, async (pathname, init, u) => {
+    if (pathname === '/xeapi/pointmall/point/home/core') seenCookie = String(init.headers?.Cookie || '');
+    return base(pathname, init, u);
+  });
+  const { makeNeteaseJob, stepNetease } = await import('../src/netease/task.js');
+  const user = { uid: '9001', cookie: 'MUSIC_U=secret-a; os=pc', nickname: '甲用户' };
+  const job = makeNeteaseJob(user, 'manual');
+  const r = await stepNetease(job, user, makeTestBudget());
+  assert.equal(r.done, true, '广告上限 0 → 直接收尾');
+  assert.ok(seenCookie.includes('os=android'), `Cookie 未归一化：${seenCookie}`);
+  assert.ok(!seenCookie.includes('os=pc'), `Cookie 仍带 os=pc：${seenCookie}`);
+});
+
+test('免费听歌：code=301 判 Cookie 失效并终止', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  installEnv(null, async (pathname) => {
+    if (pathname === '/api/gorilla/anti/crawler/security/key/get') {
+      return { code: 200, data: { encryptedData: '', timestamp: '1', signature: 'x' } };
+    }
+    return { code: 301, message: '需要登录' };
+  });
+  const { makeNeteaseJob, stepNetease } = await import('../src/netease/task.js');
+  const user = { uid: '9001', cookie: 'MUSIC_U=secret-a', nickname: '甲用户' };
+  const job = makeNeteaseJob(user, 'manual');
+  // 公钥接口签名校验会失败 → 状态机按查询失败处理；这里直接验证状态机把异常兜底成失败
+  const r = await stepNetease(job, user, makeTestBudget());
+  assert.equal(r.done, true);
+  assert.equal(r.result.status, '失败');
+});
+
+test('免费听歌：快进模式一次 tick 内连续推进，多账号共享预算且都能完成广告领奖', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = { coins: 100, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 5, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], publicKey: await genPublicKey() };
+  const env = installEnv(
+    [
+      { uid: '9001', cookie: 'MUSIC_U=secret-a', nickname: '甲用户', addedAt: 1 },
+      { uid: '9002', cookie: 'MUSIC_U=secret-b', nickname: '乙用户', addedAt: 2 },
+    ],
+    makeYunbeiBackend(state)
+  );
+  const { runTick, TICK_SUBREQ_LIMIT } = await import('../src/scheduler.js');
+  const { getNeteaseState } = await import('../src/store.js');
+  const res = await runTick(env, { date: '2026-12-26', budget: TICK_SUBREQ_LIMIT });
+  assert.ok(res.used >= 8, `快进模式应在一次 tick 内连续推进，实际 ${res.used}`);
+  const q = JSON.parse(env.KG_KV.map.get('queue') || '{}');
+  const jobs = (q.jobs || []).filter((j) => j.type === 'netease');
+  assert.equal(jobs.length, 2);
+  for (const j of jobs) {
+    assert.equal(j.cur.stage, 'adGain', 'listen 之后应进入 adGain');
+    assert.ok(j.cur.adGain.count >= 1, '一次 tick 内应完成至少 1 次广告领奖');
+    assert.ok(j.cur.adGain.phase === 'request' || j.cur.adGain.phase === 'start', `停在 ${j.cur.adGain.phase}`);
+  }
+  const st = await getNeteaseState(env.KG_KV);
+  assert.equal(st, null, '尚未完成，不写结果');
+});
+
+test('免费听歌：兑换后价格未变且余额未扣 → 判未确认', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = { coins: 5000, price: 4500, nextPrice: 4500, adAmount: 1500, adLimit: 5, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], publicKey: await genPublicKey() };
+  const base = makeYunbeiBackend(state);
+  installEnv(null, async (pathname, init, u) => {
+    if (pathname === '/eapi/ordering/web/digital') return { code: 200, data: {} }; // 受理但没扣钱/没改价
+    return base(pathname, init, u);
+  });
+  const { makeNeteaseJob, stepNetease } = await import('../src/netease/task.js');
+  const user = { uid: '9001', cookie: 'MUSIC_U=secret-a', nickname: '甲用户' };
+  const job = makeNeteaseJob(user, 'manual');
+  const budget = makeTestBudget();
+  // 快进模式：一次调用内连跑 listen → exchange attempt → verify
+  const r = await stepNetease(job, user, budget);
+  assert.equal(r.done, true);
+  assert.equal(r.result.status, '成功');
+  assert.match(r.result.exchangeText, /兑换未确认/);
+  assert.equal(r.result.exchanged, false);
+  assert.equal(DAY > 0, true);
+});

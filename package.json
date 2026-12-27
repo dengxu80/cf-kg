@@ -7,7 +7,9 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "cron:deploy": "wrangler triggers deploy",
-    "secret:list": "wrangler secret list"
+    "secret:list": "wrangler secret list",
+    "test": "node --test test/weapi.test.mjs test/netease.test.mjs",
+    "build:standalone": "wrangler deploy --dry-run --outdir standalone --minify"
   },
   "devDependencies": {
     "wrangler": "^4.164.0"
