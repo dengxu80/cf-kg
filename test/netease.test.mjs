@@ -149,6 +149,13 @@ function makeYunbeiBackend(state) {
         },
       };
     }
+    if (pathname === '/xeapi/pointmall/product/search/list') {
+      state.mallSearches = (state.mallSearches || 0) + 1;
+      return { code: 200, data: { records: [{ id: 157020519, name: '黑胶VIP天卡', price: 6000 }] } };
+    }
+    if (pathname === '/xeapi/pointmall/product/detail') {
+      return { code: 200, data: { id: 157020519, skuId: 689107878, name: '黑胶VIP天卡', price: 6000, status: 0 } };
+    }
     if (pathname === '/xeapi/ad/get') {
       return { code: 200, ads: { '400002_0': mkAd() } };
     }
@@ -164,8 +171,15 @@ function makeYunbeiBackend(state) {
     }
     if (pathname === '/eapi/ordering/web/digital') {
       state.orders += 1;
-      state.coins -= state.price;
-      state.price = state.nextPrice;
+      state.orderBodies = state.orderBodies || [];
+      state.orderBodies.push(String(init.body || ''));
+      if (state.mallSku && String(init.body || '').length) state.mallOrder = true;
+      if (state.onOrder) {
+        state.onOrder(state);
+      } else {
+        state.coins -= state.price;
+        state.price = state.nextPrice;
+      }
       return { code: 200, data: { orderId: '215580375420' } };
     }
     throw new Error(`unexpected path ${pathname}`);
@@ -330,4 +344,29 @@ test('免费听歌：非会员只攒云贝不兑「免费听歌」，广告到�
   assert.equal(state.gains, 1, '余额够也继续领广告，直到广告上限');
   assert.match(r.result.exchangeText, /非会员/);
   assert.equal(r.result.exchanged, false);
+});
+
+test('免费听歌：非会员云贝够兑换中心一日卡时，先换黑胶VIP天卡拿会员身份，再走免费续会员', async () => {
+  NOW = realDate.parse('2026-12-26T00:11:00+08:00');
+  const state = { coins: 7000, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 5, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], productName: '免费听歌时长24小时', eSource: 'core_normal', publicKey: await genPublicKey() };
+  // 兑换中心下单后：扣 6000、变成会员（商品切到黑胶VIP天卡）
+  state.onOrder = (st) => {
+    st.coins -= 6000;
+    st.productName = '黑胶VIP天卡';
+    st.eSource = 'core_vip';
+    st.price = 4500;
+    st.nextPrice = 4500;
+  };
+  const base = makeYunbeiBackend(state);
+  installEnv(null, base);
+  const { makeNeteaseJob, stepNetease } = await import('../src/netease/task.js');
+  const user = { uid: '9001', cookie: 'MUSIC_U=secret-a', nickname: '甲用户' };
+  const job = makeNeteaseJob(user, 'manual');
+  const budget = makeTestBudget(10);
+  let r = { done: false };
+  for (let i = 0; i < 10 && !r.done; i += 1) r = await stepNetease(job, user, budget);
+  assert.equal(state.orders, 1, '应先在兑换中心下单 1 次');
+  assert.equal(state.mallSearches >= 1, true, '应先查过兑换中心商品');
+  assert.equal(state.coins, 7000 - 6000, '只扣了兑换中心一日卡的 6000 云贝');
+  assert.match(job.cur.logs.map((l) => l.msg).join('；'), /兑换中心「黑胶VIP天卡」/);
 });
