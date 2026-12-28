@@ -24,6 +24,8 @@
 - [二、部署（Cloudflare Workers）](#二部署cloudflare-workers)
 - [三、使用](#三使用)
 - [四、功能详解](#四功能详解)
+  - [5. 企业微信推送（可选）](#5-企业微信推送可选)
+  - [6. 自动补 token（可选）](#6-自动补-token可选)
 - [五、每日金币脚本（Actions / 本地 / 青龙）](#五每日金币脚本actions--本地--青龙)
 - [六、扫码添加账号](#六扫码添加账号)
 
@@ -69,7 +71,7 @@
 | 扫码客户端 | 网易云音乐 APP |
 | 账号池（KV） | `netease_users` / `netease_state` |
 | 自动执行 | 北京时间 **00:10** 起，快进模式一条广告 1 个 tick（约 19 秒） |
-| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发的 174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；纯 JS 复刻 native 已被服务端风控证伪。Worker 可注入 KV `netease_check_token`（单枚）/`netease_check_tokens`（token 池），或配置 `mint_endpoint` 指向 `mint-server/`（unidbg 纯云端铸造，无需真机）实现下单前即时铸造自动续期 |
+| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发，约 170~174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；纯 JS 复刻 native 已被服务端风控证伪。支持 KV `netease_check_token`（单枚）/ `netease_check_tokens`（token 池，由 GitHub Actions 定时预铸写入），或配置 `mint_endpoint` 指向 `mint-server/`（unidbg 纯云端铸造）实现下单前即时铸造，详见[自动补 token](#6-自动补-token可选) |
 
 ### 5. 每日金币脚本（独立，不占 CF 额度）
 
@@ -79,7 +81,7 @@
 
 ## 二、部署（Cloudflare Workers）
 
-三种方式效果一样：代码在 Cloudflare 跑、每 5 分钟一次 cron、token 存自己的 KV。**只需要一个免费 Cloudflare 账号**，不需要 GitHub Token / Actions / Secret。
+三种方式效果一样：代码在 Cloudflare 跑、每 5 分钟一次 cron、token 存自己的 KV。部署 Worker 本身**只需要一个免费 Cloudflare 账号**，不需要 GitHub Token / CLI。网易云 `checkToken` 的可选自动补货使用仓库内置的 GitHub Actions（见[自动补 token](#6-自动补-token可选)，仅方式 A / C 的 GitHub 仓库可用）；不启用也不影响其它任务。
 
 > ⚠️ 大陆网络下 `workers.dev` 域名可能打不开（DNS 污染 / 连接重置）。这不影响 Worker 运行和定时任务，只是网页打不开；绑定**自定义域名**即可解决。
 
@@ -167,7 +169,7 @@ npm run deploy
 - 1 条 cron、每 5 分钟、每次 ≤24 子请求
 - 每日定点计划（00:10 网易云 / 01:10 概念版 / 01:20 豪华 VIP + 金币 A / 02:40 金币 B）按北京时间入队，每天只入队一次
 - 网易云任务**快进模式**：一次调用内连续跑完一条广告的完整链路（含 9s/8s 等待），约 19 秒 / 条
-- 账号级 cron 用量 2/5（本 Worker 1 条 + workbuddy 1 条）
+- cron 用量 1/5（免费版每账号共 5 条）
 
 ---
 
@@ -243,14 +245,19 @@ listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbei
   checkToken=<风控 token>
   ```
 
-  `skuId/eSource/price` 必须取 `home/core` 当前值（不同账号可能是「免费听歌时长24小时 688166012 / core_normal」或「黑胶SVIP升级天卡 684118651 / core_vip_svip」）。**非会员账号（`eSource=core_normal`，商品为「免费听歌时长24小时」）不兑「免费听歌」**：改为攒云贝去兑换中心换一日会员卡（云贝商城「黑胶VIP天卡」6000 云贝，`pointmall/product/search/list` → `product/detail` 取 skuId/price），拿到会员身份后商品会变成「黑胶VIP天卡 / 黑胶SVIP升级天卡」，再继续走免费续会员；判断逻辑见 `isMemberExchange()`。**`checkToken` 缺失或已用返回 `407 为保障交易安全，需重新验证您的身份信息`**——它由易盾 WatchMan SDK 向 `https://ac.dun.163.com/v2/m/b` 申请下发（174 位 hex、一次有效，重放被拒 `430 replay attack`），可从 App 任意带 token 的请求里抓取，或在 root 手机上 Frida 调 `WatchMan.getToken(9876)` 现取（返回值字段 `c`）；Worker 读取 KV `netease_check_token` 注入兑换请求（`scheduler.js` → `user.checkToken` → `exchangeListen`），实测注入后接口通过风控并成功兑换。为减少日常人工取 token，可在 root 手机上用 `.capture/mint_token.py <数量> [间隔秒]` 一次性批量预铸（写 `tokens_pool.json`），把 JSON 数组写入 KV `netease_check_tokens`；`scheduler.js` 会在真正下单时调用 `takeCheckToken()` 弹出一枚并写回剩余 token，一枚仅用于一次兑换尝试。
+  - `skuId/eSource/price` 必须取 `home/core` 当前值（不同账号可能是「免费听歌时长24小时 688166012 / core_normal」或「黑胶SVIP升级天卡 684118651 / core_vip_svip」）。
+  - **非会员账号（`eSource=core_normal`，商品为「免费听歌时长24小时」）不兑「免费听歌」**：改为攒云贝去兑换中心换一日会员卡（云贝商城「黑胶VIP天卡」6000 云贝，`pointmall/product/search/list` → `product/detail` 取 skuId/price），拿到会员身份后商品会变成「黑胶VIP天卡 / 黑胶SVIP升级天卡」，再继续走免费续会员；判断逻辑见 `isMemberExchange()`。
+- **`checkToken` 风控**：`checkToken` 缺失或已用返回 `407 为保障交易安全，需重新验证您的身份信息`；它由易盾 WatchMan SDK 向 `https://ac.dun.163.com/v2/m/b` 申请下发（真机抓取约 174 位 hex、unidbg 铸造 170 位 hex，均一次有效，重放被拒 `430 replay attack`），可从 App 任意带 token 的请求里抓取，或在 root 手机上 Frida 调 `WatchMan.getToken(9876)` 现取（返回值字段 `c`）。
+  - **单枚注入**：Worker 读 KV `netease_check_token` → `user.checkToken` → `exchangeListen`，实测注入后接口通过风控并成功兑换。
+  - **预铸池（当前方案）**：KV `netease_check_tokens` 为 JSON 数组；`scheduler.js` 下单时调用 `takeCheckToken()` 弹出一枚并写回剩余 token，一枚仅用于一次兑换尝试。日常由 GitHub Actions 定时批量铸造并写入，详见[自动补 token](#6-自动补-token可选)。
+  - **root 手机手工补货**：`.capture/mint_token.py <数量> [间隔秒]` 批量预铸（写 `tokens_pool.json`），再把 JSON 数组写入 KV `netease_check_tokens`。
 - **Cookie 注意**：KV 里扫码存的 Cookie 带 `os=pc`，走 XEAPI 服务端会返回空包；`normalizeXeapiCookie()` 归一化成 `os=android; appver=9.6.48`（KV 原值不改）。
 - **快进模式**：`stepNetease` 一次调用内最多连续推进 `MAX_STEPS_PER_CALL=8` 步（含 9s/8s `sleep`）；`AD_GAIN_MIN_INTERVAL_MS=30s` 只防同 tick 连点。
 - 任意阶段 `code=301` 判「Cookie 失效」并终止；其余异常记 warning 并降级；结果写入 KV `netease_state`（字段与旧版一致：`adGainCount/adGainAmount/dayVipCost/dayVipCoins/dayVipText/exchanged/exchangeCount/exchangeText` 等）。
 
-### 企业微信推送（可选）
+### 5. 企业微信推送（可选）
 
-`src/notify.js`：任务完成时向企业微信群机器人推送 markdown 播报，覆盖 **网易云云贝签到/兑换、酷狗概念版、酷狗音乐（豪华 VIP）** 成功/失败结果；弹出 `netease_check_tokens` 池后剩余 **5 枚** 或 **0 枚** 时额外推送续 token 提醒。推送失败只记日志，不影响主流程。
+`src/notify.js`：任务完成时向企业微信群机器人推送 markdown 播报，覆盖 **网易云云贝签到/兑换、酷狗概念版、酷狗音乐（豪华 VIP）** 成功/失败结果；从 `netease_check_tokens` 池取 token 后剩余 **5 枚** 或 **0 枚** 时额外推送续 token 提醒。推送失败只记日志，不影响主流程。
 
 配置（任选其一，支持完整 URL 或 `key=` 后面的字符串）：
 
@@ -263,52 +270,86 @@ npx wrangler secret put WECOM_WEBHOOK
 
 优先级：KV `wecom_webhook` > 环境变量 `WECOM_WEBHOOK`；未配置则不推送。
 
-### 自动补 token（可选）：unidbg 纯云端铸造 / root 设备补货
+### 6. 自动补 token（可选）
 
-Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；配置 `mint_endpoint` 后，`scheduler.js` 会在下单兑换前向铸造服务 **即时请求 1 枚新鲜 checkToken**（优先，避免过期），未配置或铸造失败时回退到 KV 预铸池 `netease_check_tokens`。
+Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备。`scheduler.js` 下单兑换前取 `checkToken` 的顺序：
 
-**方案 A（当前采用，零服务器免卡）：GitHub Actions 预铸一批 token 写入 KV 池**
+1. 配置了 KV `mint_endpoint` 时，先向铸造服务**即时请求 1 枚新鲜 token**（失败则回退第 2 步）；
+2. 从 KV 预铸池 `netease_check_tokens`（JSON 数组）取出排在前面的一枚（新 token 在数组最前），并把剩余数组写回 KV；
+3. 兑换接口返回 `407 / 420 / 430` 时，自动再从池中换下一枚重试，**最多重试 3 次**（固定注入的 `netease_check_token` 不重试）；
+4. 池子剩 **5 枚** 或 **0 枚** 时：配置了 `mint_endpoint` 会尝试批量补货，未配置则发企业微信续 token 提醒。
 
-`.github/workflows/mint-tokens.yml` 在 GitHub Actions 的 Windows runner 上构建并启动 `mint-server`（unidbg），一次铸造 20 枚（可手动改 1~50）checkToken，然后通过 Worker 的 `POST /api/mint/pool` 写入 KV `netease_check_tokens`；新 token 排在池子最前面，Worker 每次兑换尝试从池子弹出一枚（一次有效），池子上限 120 枚。**不需要任何常驻服务器、容器或信用卡。**（用 Windows runner 是因为 `unicorn:1.0.15` 的 `natives/linux_64/libunicorn_java.so` 在 Linux 上 dlopen 报 `undefined symbol: helper_div_i32`，Windows 原生库实测可加载。）
+池规则：合并写入时新 token 排在数组最前、去重、只接受 `/^[0-9a-f]{100,}$/i`，上限 **120 枚**。
 
-- 定时：北京时间 23:00~00:59 每 10 分钟补一批（覆盖 00:10 兑换窗口），其余时段每 2 小时补一批；GitHub 定时任务可能延迟 5~15 分钟，多批 + 多枚用于兜底。
-- 手动补货：Actions → **预铸网易云 checkToken** → Run workflow，`need` 默认 20。
-- 已配置：KV `mint_push_secret` 与仓库 Secret `MINT_PUSH_SECRET` 相同；仓库 Variable `MINT_PUSH_URL` 指向 Worker 的 `/api/mint/pool`（默认 `https://kg.wdnmd.de5.net/api/mint/pool`，按你的实际 Worker 域名修改）。
-- 首次部署自己的 fork 时需要：`npx wrangler kv key put mint_push_secret '<随机密钥>' --binding KG_KV --remote`，并在 GitHub 仓库设置同名 Secret `MINT_PUSH_SECRET`。
-- 说明：非实时铸造，token 在 Actions 运行完成时生成并写入 KV；若 Actions 严重延迟或 token 在兑换前过期，兑换遇到 407/420/430 时 Worker 会自动从池中再换一枚重试（最多 3 次），池子耗尽才返回失败。公开仓库 Actions 分钟数免费；仓库 60 天无提交会暂停定时任务。
+#### 方案 A（当前采用，零服务器免卡）：GitHub Actions 预铸 → Worker KV
 
-**方案 A2（可选，实时铸造，需绑卡）：`mint-server/` unidbg 云端铸造 + Render 免费容器**
+`.github/workflows/mint-tokens.yml` 在 GitHub Actions 的 Windows runner 上构建并启动 `mint-server`（unidbg），一次铸造一批 checkToken，再通过 Worker 的 `POST /api/mint/pool` 写入 KV `netease_check_tokens`。**不需要任何常驻服务器、容器或信用卡。**
 
-用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备。Cloudflare Workers 是 V8 隔离环境无法直接跑 JVM/native，但可把 `mint-server` 免费部署在 **Render**（Docker 免费 Web Service：512MB 内存 / 0.1 CPU / 750 小时/月，注册免费；**实测 2026-12-28 创建服务时平台要求绑卡做 $1 临时预授权验证，不是扣费**；15 分钟无请求会睡眠，冷启动约 1 分钟）：
+| 项 | 说明 |
+|---|---|
+| Runner | `windows-latest`（`unicorn:1.0.15` 的 `natives/linux_64/libunicorn_java.so` 在 Linux 上 dlopen 报 `undefined symbol: helper_div_i32`，Linux runner 不可用；Windows 原生库实测正常） |
+| 流程 | `mvn -q -B -DskipTests package` → 启动 `mint-server`（随机 `MINT_SECRET`、`PORT=18787`）→ 轮询 `/health` → `POST /mint` → 校验 hex → `POST {MINT_PUSH_URL}` |
+| 每次数量 | 默认 **20 枚**（`workflow_dispatch` 的 `need` 可填 1~50；单次 `/mint` 上限 50） |
+| 定时 | `*/10 15-16 * * *`（北京 23:00~00:59 每 10 分钟一批，覆盖 00:10 兑换窗口）+ `17 */2 * * *`（其余时段每 2 小时一批）；GitHub 定时可能延迟 5~15 分钟 |
+| 手动补货 | Actions → **预铸网易云 checkToken** → Run workflow，`need` 默认 `20` |
+| 写入接口 | Worker `POST /api/mint/pool`，请求头 `x-mint-secret` 与 KV `mint_push_secret` 比对（未配置该 KV 时接口返回 503） |
+| 安全 | 仓库 Secret `MINT_PUSH_SECRET`（与 KV `mint_push_secret` 相同）；Variable `MINT_PUSH_URL`（可选，默认 `https://<你的 Worker 域名>/api/mint/pool`）；日志与响应不打印完整 token |
+
+首次在自己的 fork 中启用：
+
+1. 生成随机密钥并写入 Worker KV：
+
+   ```bash
+   npx wrangler kv key put mint_push_secret '<随机密钥>' --binding KG_KV --remote
+   ```
+
+2. GitHub 仓库 → **Settings → Secrets and variables → Actions**：
+   - **Secrets**：`MINT_PUSH_SECRET` = 上面的 `<随机密钥>`；
+   - **Variables**（可选）：`MINT_PUSH_URL` = `https://<你的 Worker 域名>/api/mint/pool`。
+3. 去 Actions → **预铸网易云 checkToken** → **Run workflow** 手动跑一次，确认日志出现 `已写入 KV token 池`。
+
+**已验证（2026-12-28 实测）**
+
+- Actions run 全步骤成功（`windows-latest`），单次铸造 20 枚 170 位 hex token；推送后 KV 池 40 枚（20 枚新 token 在前 + 20 枚旧池 token 在后）；
+- 取 KV 池首枚新 token 对测试账号 `1414155062` 下单：返回 `400 云贝余额不足`（而非 `407 需重新验证身份`），风控通过（该枚已消耗并从池中移除）；
+- token 有效期探测（同一账号逐枚试单）：铸造后 **+5 / +10 / +15 / +20 分钟** 仍通过风控（均 `400 云贝余额不足`），更长间隔探测持续进行；
+- 说明：非实时铸造，token 在 Actions 运行完成时生成并写入 KV；若 Actions 延迟严重或前端 token 失效，兑换重试逻辑会继续消耗池内后续 token；池耗尽才返回 `407`。公开仓库 Actions 分钟数免费；仓库 60 天无提交会暂停定时任务。
+
+#### 方案 A2（可选，实时铸造，需绑卡）：`mint-server/` + Render 免费容器
+
+用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备。Cloudflare Workers 是 V8 隔离环境无法直接跑 JVM/native，但可把 `mint-server` 部署在 **Render** 免费 Web Service（Docker，512MB 内存 / 0.1 CPU / 750 小时/月；**实测 2026-12-28 创建服务时平台强制要求绑卡做 $1 临时预授权，不可跳过**；15 分钟无请求会睡眠，冷启动约 1 分钟）：
 
 1. Fork 本仓库到 GitHub；
 2. Render 控制台 → **New → Blueprint** → 选择本仓库（自动读取根目录 `render.yaml`，`rootDir: mint-server`）；或手动 **New → Web Service** → 选仓库 → Root Directory 填 `mint-server` → Runtime 选 Docker → Instance Type 选 Free；
 3. 环境变量 `MINT_SECRET` 填自定义密钥，等待构建完成，得到 `https://xxx.onrender.com`；
 4. 写入 KV：
 
-```bash
-npx wrangler kv key put mint_endpoint 'https://xxx.onrender.com/mint' --binding KG_KV --remote
-npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
-```
+   ```bash
+   npx wrangler kv key put mint_endpoint 'https://xxx.onrender.com/mint' --binding KG_KV --remote
+   npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
+   ```
 
 Worker 的 tick 每 5 分钟顺带 GET `/health` 保活（避免 Render 15 分钟空闲睡眠导致兑换时冷启动；750h/月够单实例 24×7，约 744h）。若不想保活也可删掉 `src/index.js` 里的 `warmMintEndpoint` 调用，靠 60 秒超时兜底冷启动。
 
 其他免费/低成本容器选择：
-- **Koyeb**：1 个免费 Web Service，512MB / 0.1 vCPU，闲置 1 小时缩容；需绑卡（$29 预授权占位）。
-- **Northflank Sandbox**：2 个免费 Service，$20/月资源额度，不休眠；需绑卡。
-- **Google Cloud Run**：每月有免费额度，按请求唤醒；需开通 Cloud Billing（绑卡）。
-- **Cloudflare Containers**：与 Worker 同平台，但**需要 Workers Paid（$5/月最低）**，无免费容器额度；免费版 Worker 不能跑 JVM。
-- **Oracle Cloud Always Free ARM VM**：永久免费 4 核 24GB 虚拟机（实际是服务器，需绑卡且可能抢不到库存）。
-- **Back4App Containers**：免费 256MB 内存，对本服务可能偏紧（实测 RSS 约 130MB，但 Maven 构建/峰值有风险）。
-- **Hugging Face Spaces**：2026 年起新免费账号 Docker Space 可能需 PRO（$9/月），不推荐作为免费首选。
 
-实测铸造的 token 下单时接口由 `407 需重新验证身份` 变为 `400 云贝余额不足`，说明风控校验已通过；`-Xmx256m` 本机实测可用（RSS 约 130MB）。
+| 平台 | 免费额度 | 说明 |
+|---|---|---|
+| Koyeb | 1 个免费 Web Service，512MB / 0.1 vCPU | 闲置 1 小时缩容；需绑卡（$29 预授权占位） |
+| Northflank Sandbox | 2 个免费 Service，$20/月资源额度 | 不休眠；需绑卡 |
+| Google Cloud Run | 每月免费额度，按请求唤醒 | 需开通 Cloud Billing（绑卡） |
+| Cloudflare Containers | 无免费额度 | 需要 Workers Paid（$5/月最低）；免费版 Worker 不能跑 JVM |
+| Oracle Cloud Always Free | 4 核 24GB ARM 虚拟机 | 实际是服务器；需绑卡且可能抢不到库存 |
+| Back4App Containers | 256MB 内存 | 对本服务偏紧（实测 RSS 约 130MB，构建/峰值有风险）；免费实例可能约 60 分钟停止/重启 |
+| Hugging Face Spaces | 新免费账号 Docker Space 可能需 PRO（$9/月） | 2026 年起不推荐作为免费首选 |
+
+本地运行 / Docker 构建（`-Xmx256m` 与本机 `-Xmx128m` 实测均可正常铸造，RSS 约 126~130MB）：
 
 ```bash
-# 构建（JDK 17 + Maven）并本地启动
+# 构建（JDK 17 + Maven）并本地启动；Windows 下 -Dso= 必须用绝对路径
 cd mint-server
 mvn -q -DskipTests package
-MINT_SECRET='自定义密钥' PORT=8787 java -Xmx512m -Dso=libnetmobsec-4.4.7.so -jar target/mint-server.jar
+MINT_SECRET='自定义密钥' PORT=8787 java -Xmx256m -Dso=/abs/path/to/libnetmobsec-4.4.7.so -jar target/mint-server.jar
 # 或 Docker
 docker build -t kg-mint . && docker run -d -p 8787:8787 -e MINT_SECRET='自定义密钥' kg-mint
 # 本地配置 Worker（地址需公网 HTTPS 或经反代/隧道暴露）
@@ -316,7 +357,9 @@ npx wrangler kv key put mint_endpoint 'https://你的铸造服务地址/mint' --
 npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
 ```
 
-**方案 B（备选）：root 手机 / 云手机上的 `.capture/mint_server.py`**（Frida 调 `WatchMan.getToken(9876)` 实时铸造）
+#### 方案 B（备选）：root 手机 / 云手机上的 `.capture/mint_server.py`
+
+Frida 调 `WatchMan.getToken(9876)` 实时铸造：
 
 ```bash
 # 设备上（Termux，frida-server 已启动、网易云 App 在前台）
@@ -325,7 +368,7 @@ npx wrangler kv key put mint_endpoint 'https://你的设备地址/mint' --bindin
 npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
 ```
 
-未配置 `mint_endpoint` 时只发企业微信续 token 提醒，不影响现有流程。
+未配置 `mint_endpoint` 时仅使用 KV 预铸池；池子见底时只发企业微信续 token 提醒，不影响现有流程。
 
 ---
 
