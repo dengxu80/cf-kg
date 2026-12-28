@@ -69,7 +69,7 @@
 | 扫码客户端 | 网易云音乐 APP |
 | 账号池（KV） | `netease_users` / `netease_state` |
 | 自动执行 | 北京时间 **00:10** 起，快进模式一条广告 1 个 tick（约 19 秒） |
-| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发的 174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；Worker 可用 KV `netease_check_token` 注入现取的 token |
+| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发的 174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；Worker 可用 KV `netease_check_token`（单枚）或 `netease_check_tokens`（token 池 JSON 数组，兑换时按需弹出）注入预铸 token |
 
 ### 5. 每日金币脚本（独立，不占 CF 额度）
 
@@ -243,7 +243,7 @@ listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbei
   checkToken=<风控 token>
   ```
 
-  `skuId/eSource/price` 必须取 `home/core` 当前值（不同账号可能是「免费听歌时长24小时 688166012 / core_normal」或「黑胶SVIP升级天卡 684118651 / core_vip_svip」）。**非会员账号（`eSource=core_normal`，商品为「免费听歌时长24小时」）不兑「免费听歌」**：改为攒云贝去兑换中心换一日会员卡（云贝商城「黑胶VIP天卡」6000 云贝，`pointmall/product/search/list` → `product/detail` 取 skuId/price），拿到会员身份后商品会变成「黑胶VIP天卡 / 黑胶SVIP升级天卡」，再继续走免费续会员；判断逻辑见 `isMemberExchange()`。**`checkToken` 缺失或已用返回 `407 为保障交易安全，需重新验证您的身份信息`**——它由易盾 WatchMan SDK 向 `https://ac.dun.163.com/v2/m/b` 申请下发（174 位 hex、一次有效，重放被拒 `430 replay attack`），可从 App 任意带 token 的请求里抓取，或在 root 手机上 Frida 调 `WatchMan.getToken(9876)` 现取（返回值字段 `c`）；Worker 读取 KV `netease_check_token` 注入兑换请求（`scheduler.js` → `user.checkToken` → `exchangeListen`），实测注入后接口通过风控（返回业务错误 `400 商品已下架` 而非 `407`）。
+  `skuId/eSource/price` 必须取 `home/core` 当前值（不同账号可能是「免费听歌时长24小时 688166012 / core_normal」或「黑胶SVIP升级天卡 684118651 / core_vip_svip」）。**非会员账号（`eSource=core_normal`，商品为「免费听歌时长24小时」）不兑「免费听歌」**：改为攒云贝去兑换中心换一日会员卡（云贝商城「黑胶VIP天卡」6000 云贝，`pointmall/product/search/list` → `product/detail` 取 skuId/price），拿到会员身份后商品会变成「黑胶VIP天卡 / 黑胶SVIP升级天卡」，再继续走免费续会员；判断逻辑见 `isMemberExchange()`。**`checkToken` 缺失或已用返回 `407 为保障交易安全，需重新验证您的身份信息`**——它由易盾 WatchMan SDK 向 `https://ac.dun.163.com/v2/m/b` 申请下发（174 位 hex、一次有效，重放被拒 `430 replay attack`），可从 App 任意带 token 的请求里抓取，或在 root 手机上 Frida 调 `WatchMan.getToken(9876)` 现取（返回值字段 `c`）；Worker 读取 KV `netease_check_token` 注入兑换请求（`scheduler.js` → `user.checkToken` → `exchangeListen`），实测注入后接口通过风控并成功兑换。为减少日常人工取 token，可在 root 手机上用 `.capture/mint_token.py <数量> [间隔秒]` 一次性批量预铸（写 `tokens_pool.json`），把 JSON 数组写入 KV `netease_check_tokens`；`scheduler.js` 会在真正下单时调用 `takeCheckToken()` 弹出一枚并写回剩余 token，一枚仅用于一次兑换尝试。
 - **Cookie 注意**：KV 里扫码存的 Cookie 带 `os=pc`，走 XEAPI 服务端会返回空包；`normalizeXeapiCookie()` 归一化成 `os=android; appver=9.6.48`（KV 原值不改）。
 - **快进模式**：`stepNetease` 一次调用内最多连续推进 `MAX_STEPS_PER_CALL=8` 步（含 9s/8s `sleep`）；`AD_GAIN_MIN_INTERVAL_MS=30s` 只防同 tick 连点。
 - 任意阶段 `code=301` 判「Cookie 失效」并终止；其余异常记 warning 并降级；结果写入 KV `netease_state`（字段与旧版一致：`adGainCount/adGainAmount/dayVipCost/dayVipCoins/dayVipText/exchanged/exchangeCount/exchangeText` 等）。
