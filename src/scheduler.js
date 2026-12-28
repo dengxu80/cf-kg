@@ -916,9 +916,23 @@ export async function runTick(env, opts = {}) {
     if (!neteaseUsersCache) neteaseUsersCache = await getNeteaseUsers(kv);
     return neteaseUsersCache;
   }
+  let neteaseCheckToken;
+  async function neteaseCheckTokenOf() {
+    if (neteaseCheckToken === undefined) {
+      try {
+        neteaseCheckToken = String((await kv.get('netease_check_token')) || '').trim();
+      } catch {
+        neteaseCheckToken = '';
+      }
+    }
+    return neteaseCheckToken;
+  }
   async function neteaseUserOf(uid) {
     const list = await neteaseUsersOf();
-    return list.find((u) => String(u.uid) === String(uid)) || null;
+    const u = list.find((x) => String(x.uid) === String(uid)) || null;
+    if (!u) return null;
+    const token = await neteaseCheckTokenOf();
+    return token ? { ...u, checkToken: token } : u;
   }
 
   // 当前「酷狗音乐」账号池：优先 std，空时回退 concept

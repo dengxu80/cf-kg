@@ -323,8 +323,10 @@ export async function claimAdRights(cookie, snap, { exposureTime, clickTime } = 
  *   business=YunBei, paymentMethod=4,
  *   digitalResources=[{business:'YunBei',quantity:1,skuID:<home/core 商品 skuId>}],
  *   ext={sceneCode:'YB00102', eSource:<products[0].esource>, price:<当前价>}, from=h5, checkToken
- * 注意：服务端风控要求 checkToken（= App 的 X-antiCheatToken，170 位 hex，一次性）；
- *       缺失/过期返回 code=407「为保障交易安全，需重新验证您的身份信息」。
+ * 注意：服务端风控要求 checkToken（= App 的 checkToken / X-antiCheatToken，170~174 位 hex）；
+ *       缺失返回 code=407「为保障交易安全，需重新验证您的身份信息」。
+ *       实测：从 App 普通请求里抓到的 checkToken 直接可用（返回 400 业务错误而非 407），
+ *       且数小时后仍有效，说明不是一次性/短时效；由调度器从 KV `netease_check_token` 注入。
  */
 export async function exchangeListen(cookie, { skuId, price, eSource = 'core_normal', sceneCode = 'YB00102', checkToken = '' } = {}) {
   const c = normalizeXeapiCookie(cookie);

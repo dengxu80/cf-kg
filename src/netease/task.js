@@ -509,8 +509,8 @@ export async function stepNetease(job, user, budget) {
       let r;
       try {
         r = isMall
-          ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102' })
-          : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal' });
+          ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102', checkToken: user.checkToken || '' })
+          : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal', checkToken: user.checkToken || '' });
       } catch (e) {
         warn(`兑换请求异常: ${e?.message || e}`);
         return stopExchange('兑换请求异常');
