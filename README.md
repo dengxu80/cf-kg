@@ -269,7 +269,7 @@ Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；
 
 **方案 A（推荐，无需真机/服务器）：`mint-server/` unidbg 云端铸造 + 免费容器**
 
-用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备。Cloudflare Workers 是 V8 隔离环境无法直接跑 JVM/native，但可把 `mint-server` 免费部署在 **Render**（Docker 免费 Web Service：512MB 内存 / 0.1 CPU / 750 小时/月，无需信用卡，15 分钟无请求会睡眠，冷启动约 1 分钟）：
+用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备。Cloudflare Workers 是 V8 隔离环境无法直接跑 JVM/native，但可把 `mint-server` 免费部署在 **Render**（Docker 免费 Web Service：512MB 内存 / 0.1 CPU / 750 小时/月，注册免费；**实测 2026-12-28 创建服务时平台要求绑卡做 $1 临时预授权验证，不是扣费**；15 分钟无请求会睡眠，冷启动约 1 分钟）：
 
 1. Fork 本仓库到 GitHub；
 2. Render 控制台 → **New → Blueprint** → 选择本仓库（自动读取根目录 `render.yaml`，`rootDir: mint-server`）；或手动 **New → Web Service** → 选仓库 → Root Directory 填 `mint-server` → Runtime 选 Docker → Instance Type 选 Free；

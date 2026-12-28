@@ -31,7 +31,7 @@ docker build -t kg-mint .
 docker run -d --name kg-mint -p 8787:8787 -e MINT_SECRET='自定义密钥' kg-mint
 ```
 
-## 免费部署到 Render（无需服务器 / 信用卡）
+## 免费部署到 Render（无需服务器；实测创建时需绑卡做 $1 预授权验证）
 
 仓库根目录已带 `render.yaml`：
 
@@ -47,7 +47,8 @@ npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
 ```
 
 限制与对策：
-- Render Free 为 512MB 内存 / 0.1 CPU / 750 小时/月，本服务 `-Xmx256m` 实测 RSS 约 130MB，可运行；
+- Render Free 为 512MB 内存 / 0.1 CPU / 750 小时/月，本服务 `-Xmx256m` 实测 RSS 约 130MB、`-Xmx128m` 实测 RSS 约 126MB 均可正常铸造；
+- 实测 2026-12-28 新账号创建 Web Service 时会弹出 Add Card，要求绑卡做 $1 临时预授权（不扣费）；不想绑卡可改用 Back4App Containers（256MB / 0.25 CPU，免卡，但免费实例可能定期休眠/重启，需实测）；
 - 空闲 15 分钟睡眠、冷启动约 1 分钟：Worker tick 每 5 分钟会 GET `/health` 保活；即使睡眠，Worker 的铸造请求也设置了 60s 超时，失败时回退 KV token 池；
 - 其他平台对比见根目录 `README.md`「自动补 token」小节。
 
