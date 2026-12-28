@@ -2,11 +2,16 @@
 # GitHub Actions 预铸网易云 checkToken → 写入 Cloudflare KV token 池
 #
 # 原理：
-#   - GitHub Actions 的 Ubuntu runner 上构建并启动 mint-server（unidbg 模拟
+#   - GitHub Actions 的 Windows runner 上构建并启动 mint-server（unidbg 模拟
 #     libnetmobsec-4.4.7.so），一次铸造一批 170 位 hex checkToken；
 #   - 通过 Worker 的 POST /api/mint/pool（x-mint-secret 鉴权）写入 KV
 #     `netease_check_tokens`，新 token 排在池子最前面；
 #   - Worker 兑云贝时从池子取一枚（一次有效），无需任何常驻服务器。
+#
+# 为什么用 windows-latest 而不是 ubuntu-latest：
+#   unidbg 依赖的 com.github.zhkl0228:unicorn:1.0.15 里 natives/linux_64/libunicorn_java.so
+#   在 Linux 上 dlopen 报 `undefined symbol: helper_div_i32`（该平台包本身链接不完整），
+#   natives/windows_64/unicorn_java.dll 经本机与 Actions 实测可正常加载、铸造。
 #
 # 首次使用前配置（仓库 Settings → Secrets and variables → Actions）：
 #   Secrets：MINT_PUSH_SECRET = 与 KV mint_push_secret 相同的随机密钥
@@ -43,8 +48,11 @@ permissions:
 
 jobs:
   mint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -62,11 +70,12 @@ jobs:
           MINT_PUSH_SECRET: ${{ secrets.MINT_PUSH_SECRET }}
           MINT_PUSH_URL: ${{ vars.MINT_PUSH_URL || 'https://kg.wdnmd.de5.net/api/mint/pool' }}
         run: |
-          if [ -z "$MINT_PUSH_SECRET" ]; then
-            echo "::error::未配置 MINT_PUSH_SECRET — 仓库 Settings → Secrets and variables → Actions → New repository secret（值需与 KV mint_push_secret 相同）"
+          if ([string]::IsNullOrWhiteSpace($env:MINT_PUSH_SECRET)) {
+            Write-Host "::error::未配置 MINT_PUSH_SECRET — 仓库 Settings → Secrets and variables → Actions → New repository secret（值需与 KV mint_push_secret 相同）"
             exit 1
-          fi
-          echo "✅ 推送地址: $MINT_PUSH_URL"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:MINT_PUSH_URL)) { $env:MINT_PUSH_URL = 'https://kg.wdnmd.de5.net/api/mint/pool' }
+          Write-Host "推送地址: $($env:MINT_PUSH_URL)"
 
       - name: 构建 mint-server（unidbg）
         working-directory: mint-server
@@ -78,77 +87,85 @@ jobs:
         env:
           NEED: ${{ github.event.inputs.need || '20' }}
         run: |
-          set -euo pipefail
-          MINT_SECRET="$(openssl rand -hex 16)"
-          PORT=18787
-          echo "--- runner info ---"
-          uname -a
-          java -XshowSettings:properties -version 2>&1 | grep -E 'os\.(name|arch)|java\.io\.tmpdir' || true
-          # unidbg 的 Unicorn JNI 库在 Linux runner 上经 NativeLoader 动态解压时加载失败（Couldn't load library unicorn_java），
-          # 这里直接把对应平台的 .so 解压到工作目录并用 java.library.path 显式提供给 System.loadLibrary
-          mkdir -p native-linux
-          unzip -o -j -q target/mint-server.jar 'natives/linux_64/libunicorn_java.so' -d native-linux
-          chmod +x native-linux/libunicorn_java.so
-          echo "--- unicorn native ---"
-          ls -l native-linux
-          ldd native-linux/libunicorn_java.so || true
-          java -Xmx256m \
-            -Djava.library.path="$PWD/native-linux" \
-            -Dorg.slf4j.simpleLogger.defaultLogLevel=debug \
-            -Dso="$PWD/libnetmobsec-4.4.7.so" \
-            -jar target/mint-server.jar > /tmp/mint-server.log 2>&1 &
-          PID=$!
-          trap 'kill $PID 2>/dev/null || true' EXIT
-          READY=0
-          for i in $(seq 1 60); do
-            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then READY=1; break; fi
-            if ! kill -0 $PID 2>/dev/null; then break; fi
-            sleep 0.5
-          done
-          if [ "$READY" != "1" ]; then
-            echo "::error::mint-server 启动超时或进程已退出"
-            tail -80 /tmp/mint-server.log || true
-            exit 1
-          fi
-          NEED="$(printf '%s' "$NEED" | tr -cd '0-9')"
-          [ -n "$NEED" ] || NEED=20
-          [ "$NEED" -ge 1 ] || NEED=1
-          [ "$NEED" -le 50 ] || NEED=50
-          if ! curl -fsS -X POST "http://127.0.0.1:${PORT}/mint" \
-            -H "Content-Type: application/json" \
-            -H "x-mint-secret: ${MINT_SECRET}" \
-            -d "{\"need\":${NEED}}" -o /tmp/minted.json; then
-            echo "::error::铸造请求失败"
-            tail -80 /tmp/mint-server.log
-            exit 1
-          fi
-          node -e '
-            const fs = require("fs");
-            const j = JSON.parse(fs.readFileSync("/tmp/minted.json", "utf8"));
-            const toks = (j.tokens || []).map((x) => String(x || "").trim()).filter((x) => /^[0-9a-f]{100,}$/i.test(x));
-            if (!toks.length) { console.error("铸造结果没有有效 token:", JSON.stringify(j).slice(0, 300)); process.exit(1); }
-            fs.writeFileSync("/tmp/tokens-pool.json", JSON.stringify({ tokens: toks }));
-            console.log(`minted=${toks.length} len=${toks[0].length}`);
-          '
+          $ErrorActionPreference = 'Stop'
+          $need = 20
+          if ($env:NEED -match '^\d+$') { $need = [int]$env:NEED }
+          $need = [Math]::Min(50, [Math]::Max(1, $need))
+          $secret = [guid]::NewGuid().ToString('N')
+          $port = 18787
+          $so = (Resolve-Path 'libnetmobsec-4.4.7.so').Path
+          $jar = (Resolve-Path 'target\mint-server.jar').Path
+          $log = Join-Path $env:RUNNER_TEMP 'mint-server.log'
+          $errLog = Join-Path $env:RUNNER_TEMP 'mint-server.err.log'
+          $env:PORT = "$port"
+          $env:MINT_SECRET = $secret
+          Write-Host "启动 mint-server: need=$need"
+          $p = Start-Process -FilePath 'java' -ArgumentList @('-Xmx256m', "-Dso=$so", '-jar', $jar) -WorkingDirectory (Get-Location).Path -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              Start-Sleep -Milliseconds 500
+              if ($p.HasExited) { break }
+              try {
+                $h = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -UseBasicParsing -TimeoutSec 2
+                if ($h.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+            }
+            if (-not $ready) {
+              Write-Host "::error::mint-server 启动超时或进程已退出 (exited=$($p.HasExited))"
+              if (Test-Path $log) { Get-Content $log -Tail 80 -Encoding UTF8 }
+              if (Test-Path $errLog) { Get-Content $errLog -Tail 80 -Encoding UTF8 }
+              exit 1
+            }
+            try {
+              $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/mint" -Method Post `
+                -Headers @{ 'x-mint-secret' = $secret } -ContentType 'application/json' `
+                -Body (@{ need = $need } | ConvertTo-Json -Compress) -UseBasicParsing -TimeoutSec 120
+              $j = $resp.Content | ConvertFrom-Json
+            } catch {
+              Write-Host "::error::铸造请求失败: $($_.Exception.Message)"
+              if (Test-Path $log) { Get-Content $log -Tail 80 -Encoding UTF8 }
+              if (Test-Path $errLog) { Get-Content $errLog -Tail 80 -Encoding UTF8 }
+              exit 1
+            }
+            $toks = @($j.tokens | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^[0-9a-f]{100,}$' } | Select-Object -Unique)
+            if ($toks.Count -eq 0) {
+              $preview = [string]$resp.Content
+              if ($preview.Length -gt 300) { $preview = $preview.Substring(0, 300) }
+              Write-Host "::error::铸造结果没有有效 token: $preview"
+              exit 1
+            }
+            $out = Join-Path $env:RUNNER_TEMP 'tokens-pool.json'
+            [IO.File]::WriteAllText($out, (@{ tokens = $toks } | ConvertTo-Json -Compress))
+            Write-Host "minted=$($toks.Count) len=$($toks[0].Length)"
+          } finally {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          }
 
       - name: 推送到 Worker KV token 池
         env:
           MINT_PUSH_SECRET: ${{ secrets.MINT_PUSH_SECRET }}
           MINT_PUSH_URL: ${{ vars.MINT_PUSH_URL || 'https://kg.wdnmd.de5.net/api/mint/pool' }}
         run: |
-          set -euo pipefail
-          curl -fsS --retry 3 --retry-delay 5 --max-time 30 -X POST "$MINT_PUSH_URL" \
-            -H "Content-Type: application/json" \
-            -H "x-mint-secret: $MINT_PUSH_SECRET" \
-            --data-binary @/tmp/tokens-pool.json | tee /tmp/push-resp.json
-          echo
-          node -e '
-            const fs = require("fs");
-            const r = JSON.parse(fs.readFileSync("/tmp/push-resp.json", "utf8"));
-            if (!r.ok) { console.error("推送被 Worker 拒绝:", JSON.stringify(r)); process.exit(1); }
-            console.log(`✅ 已写入 KV token 池: 本次 ${r.received} 枚，池内共 ${r.total} 枚`);
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-                `## checkToken 预铸完成\n\n- 本次接收: **${r.received}** 枚\n- KV 池剩余: **${r.total}** 枚\n`);
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'tokens-pool.json'
+          $url = $env:MINT_PUSH_URL
+          if ([string]::IsNullOrWhiteSpace($url)) { $url = 'https://kg.wdnmd.de5.net/api/mint/pool' }
+          $resp = $null
+          for ($i = 1; $i -le 3; $i++) {
+            try {
+              $resp = Invoke-WebRequest -Uri $url -Method Post -Headers @{ 'x-mint-secret' = $env:MINT_PUSH_SECRET } `
+                -ContentType 'application/json' -InFile $out -UseBasicParsing -TimeoutSec 60
+              break
+            } catch {
+              Write-Host "推送第 $i 次失败: $($_.Exception.Message)"
+              if ($i -lt 3) { Start-Sleep -Seconds 5 }
             }
-          '
+          }
+          if (-not $resp) { Write-Host "::error::推送 Worker 失败"; exit 1 }
+          $r = $resp.Content | ConvertFrom-Json
+          if (-not $r.ok) { Write-Host "::error::推送被 Worker 拒绝: $($resp.Content)"; exit 1 }
+          Write-Host "已写入 KV token 池: 本次 $($r.received) 枚，池内共 $($r.total) 枚"
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8 -Value "## checkToken 预铸完成`n`n- 本次接收: **$($r.received)** 枚`n- KV 池剩余: **$($r.total)** 枚"
+          }

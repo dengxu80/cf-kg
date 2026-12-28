@@ -506,17 +506,36 @@ export async function stepNetease(job, user, budget) {
       }
       if (!isMall && D.skuId == null) return stopExchange('未兑换：缺少商品 skuId');
       budget.take();
-      const tok = user.checkToken
+      let tok = user.checkToken
         ? user.checkToken
         : (typeof user.takeCheckToken === 'function' ? await user.takeCheckToken() : '');
       let r;
-      try {
-        r = isMall
-          ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102', checkToken: tok })
-          : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal', checkToken: tok });
-      } catch (e) {
-        warn(`兑换请求异常: ${e?.message || e}`);
-        return stopExchange('兑换请求异常');
+      // 预铸池里的 token 可能过期/已被用过：遇到 407/420/430 时从池中再换一枚重试（固定 user.checkToken 不重试）
+      const tokenRejected = new Set([407, 420, 430]);
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          r = isMall
+            ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102', checkToken: tok })
+            : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal', checkToken: tok });
+        } catch (e) {
+          warn(`兑换请求异常: ${e?.message || e}`);
+          return stopExchange('兑换请求异常');
+        }
+        if (
+          r.ok ||
+          user.checkToken ||
+          !tokenRejected.has(Number(r.code)) ||
+          attempt >= 2 ||
+          budget.left < 1 ||
+          typeof user.takeCheckToken !== 'function'
+        ) {
+          break;
+        }
+        const nextTok = await user.takeCheckToken();
+        if (!nextTok) break;
+        warn(`兑换 checkToken 被拒 code=${r.code}，换池中下一枚重试`);
+        tok = nextTok;
+        budget.take();
       }
       if (r.code === 301) return failCookie();
       if (r.ok) {
