@@ -55,6 +55,7 @@ import {
   youthVip,
   userVipDetail,
 } from './kugou/endpoints.js';
+import { sendWecomMessage, formatDailyReport, formatTokenWarning } from './notify.js';
 
 /** 调度队列的 cron 表达式（需与 wrangler.jsonc 保持一致） */
 export const TICK_CRON = '1,6,11,16,21,26,31,36,41,46,51,56 * * * *';
@@ -857,6 +858,7 @@ export async function runTick(env, opts = {}) {
   const date = opts.date || beijingDate();
   const budget = makeBudget(Number(opts.budget ?? TICK_SUBREQ_LIMIT));
   const logs = [];
+  const notifyLines = [];
   const push = (m) => {
     logs.push(m);
     if (typeof opts.onLog === 'function') {
@@ -937,6 +939,9 @@ export async function runTick(env, opts = {}) {
         if (!Array.isArray(arr) || !arr.length) return '';
         const tok = String(arr.shift() || '').trim();
         await kv.put('netease_check_tokens', JSON.stringify(arr));
+        if (tok && (arr.length === 5 || arr.length === 0)) {
+          await sendWecomMessage(env, kv, formatTokenWarning(arr.length));
+        }
         return tok;
       } catch {
         return '';
@@ -1210,7 +1215,9 @@ export async function runTick(env, opts = {}) {
           else if (Array.isArray(r.result.warnings) && r.result.warnings.length) {
             parts.push(`注意:${r.result.warnings.join('；')}`);
           }
-          push(parts.join(' '));
+          const line = parts.join(' ');
+          push(line);
+          notifyLines.push(line);
           await writeNeteaseState(env, q, job.trigger);
         }
       } catch (e) {
@@ -1239,7 +1246,9 @@ export async function runTick(env, opts = {}) {
           error: msg,
           logs: Array.isArray(cur.logs) ? cur.logs : [],
         };
-        push(`[netease] 账号 ${maskIdentifier(job.uid)} ${msg}`);
+        const line = `[网易云] 账号 ${maskIdentifier(job.uid)} ${msg}`;
+        push(line);
+        notifyLines.push(line);
         await writeNeteaseState(env, q, job.trigger);
       }
       return;
@@ -1266,9 +1275,9 @@ export async function runTick(env, opts = {}) {
           removeJob(q, job);
           const uid = String(job.uid);
           q.concept.results[uid] = r.result;
-          push(
-            `[概念] ${r.result.nickname} ${r.result.status} 听歌:${r.result.listen} 广告:${r.result.vipClaim} 到期:${r.result.vipExpiry}`
-          );
+          const line = `[概念] ${r.result.nickname} ${r.result.status} 听歌:${r.result.listen} 广告:${r.result.vipClaim} 到期:${r.result.vipExpiry}`;
+          push(line);
+          notifyLines.push(line);
           if (!q.jobs.some((j) => j.type === 'concept')) {
             await writeConceptState(env, q, job.trigger, await usersOf(job.kind));
           }
@@ -1280,11 +1289,12 @@ export async function runTick(env, opts = {}) {
           removeJob(q, job);
           const uid = String(job.uid);
           q.svip.results[uid] = r.result;
-          push(
+          const line =
             `[豪华VIP] ${r.result.nickname} ${r.result.status} ${r.result.done}/${r.result.max}` +
-              `${r.result.orderNo ? ` 订单 ${r.result.orderNo}` : ''}` +
-              `${r.result.error ? ` ${r.result.error}` : ''}`
-          );
+            `${r.result.orderNo ? ` 订单 ${r.result.orderNo}` : ''}` +
+            `${r.result.error ? ` ${r.result.error}` : ''}`;
+          push(line);
+          notifyLines.push(line);
           const cs = await coinState(job.kind);
           const st = getUserState(cs, uid);
           if (r.result.status === '已领取') {
@@ -1373,6 +1383,10 @@ export async function runTick(env, opts = {}) {
   ) {
     const cs = await coinState(listKind);
     await writeStdState(env, q, cs, listKind, currentUsers, 'cron');
+  }
+
+  if (notifyLines.length) {
+    await sendWecomMessage(env, kv, formatDailyReport(notifyLines, date));
   }
 
   return { date, used: budget.used, logs };

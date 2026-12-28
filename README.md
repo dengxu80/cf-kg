@@ -248,6 +248,21 @@ listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbei
 - **快进模式**：`stepNetease` 一次调用内最多连续推进 `MAX_STEPS_PER_CALL=8` 步（含 9s/8s `sleep`）；`AD_GAIN_MIN_INTERVAL_MS=30s` 只防同 tick 连点。
 - 任意阶段 `code=301` 判「Cookie 失效」并终止；其余异常记 warning 并降级；结果写入 KV `netease_state`（字段与旧版一致：`adGainCount/adGainAmount/dayVipCost/dayVipCoins/dayVipText/exchanged/exchangeCount/exchangeText` 等）。
 
+### 企业微信推送（可选）
+
+`src/notify.js`：任务完成时向企业微信群机器人推送 markdown 播报，覆盖 **网易云云贝签到/兑换、酷狗概念版、酷狗音乐（豪华 VIP）** 成功/失败结果；弹出 `netease_check_tokens` 池后剩余 **5 枚** 或 **0 枚** 时额外推送续 token 提醒。推送失败只记日志，不影响主流程。
+
+配置（任选其一，支持完整 URL 或 `key=` 后面的字符串）：
+
+```bash
+# KV（推荐，可随时改）
+npx wrangler kv key put wecom_webhook '<企业微信群机器人 key 或完整 URL>' --binding KG_KV --remote
+# 或 Worker Secret
+npx wrangler secret put WECOM_WEBHOOK
+```
+
+优先级：KV `wecom_webhook` > 环境变量 `WECOM_WEBHOOK`；未配置则不推送。
+
 ---
 
 ## 五、每日金币脚本（Actions / 本地 / 青龙）
