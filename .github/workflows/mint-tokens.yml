@@ -1,0 +1,138 @@
+# ============================================================================
+# GitHub Actions 预铸网易云 checkToken → 写入 Cloudflare KV token 池
+#
+# 原理：
+#   - GitHub Actions 的 Ubuntu runner 上构建并启动 mint-server（unidbg 模拟
+#     libnetmobsec-4.4.7.so），一次铸造一批 170 位 hex checkToken；
+#   - 通过 Worker 的 POST /api/mint/pool（x-mint-secret 鉴权）写入 KV
+#     `netease_check_tokens`，新 token 排在池子最前面；
+#   - Worker 兑云贝时从池子取一枚（一次有效），无需任何常驻服务器。
+#
+# 首次使用前配置（仓库 Settings → Secrets and variables → Actions）：
+#   Secrets：MINT_PUSH_SECRET = 与 KV mint_push_secret 相同的随机密钥
+#   Variables（可选）：MINT_PUSH_URL 默认 https://kg.wdnmd.de5.net/api/mint/pool
+#
+# 说明：
+#   - 定时任务在 GitHub 高负载时可能延迟 5~15 分钟，所以兑换窗口
+#     （北京 00:10）前后每 10 分钟补一批；其余时间每 2 小时补一次；
+#   - 公开仓库的 Actions 分钟数免费；fork 仓库 60 天无提交会暂停定时任务；
+#   - 可用 Actions → 预铸网易云 checkToken → Run workflow 手动立即补货。
+# ============================================================================
+
+name: 预铸网易云 checkToken
+
+on:
+  schedule:
+    # 北京 23:00~00:59 每 10 分钟一批，保证 00:10 兑换时池子前端是新鲜 token
+    - cron: "*/10 15-16 * * *"
+    # 其余时段每 2 小时补一批，供手动兑换/补跑使用
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      need:
+        description: "本次铸造数量（1-50，Worker 池上限 120 枚）"
+        required: true
+        default: "20"
+
+concurrency:
+  group: mint-netease-tokens
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: mint-server/pom.xml
+
+      - name: 检查配置
+        env:
+          MINT_PUSH_SECRET: ${{ secrets.MINT_PUSH_SECRET }}
+          MINT_PUSH_URL: ${{ vars.MINT_PUSH_URL || 'https://kg.wdnmd.de5.net/api/mint/pool' }}
+        run: |
+          if [ -z "$MINT_PUSH_SECRET" ]; then
+            echo "::error::未配置 MINT_PUSH_SECRET — 仓库 Settings → Secrets and variables → Actions → New repository secret（值需与 KV mint_push_secret 相同）"
+            exit 1
+          fi
+          echo "✅ 推送地址: $MINT_PUSH_URL"
+
+      - name: 构建 mint-server（unidbg）
+        working-directory: mint-server
+        run: mvn -q -B -DskipTests package
+
+      - name: 启动本地铸造服务并申请 token
+        id: mint
+        working-directory: mint-server
+        env:
+          NEED: ${{ github.event.inputs.need || '20' }}
+        run: |
+          set -euo pipefail
+          MINT_SECRET="$(openssl rand -hex 16)"
+          PORT=18787
+          java -Xmx256m -Dso="$PWD/libnetmobsec-4.4.7.so" -jar target/mint-server.jar > /tmp/mint-server.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then READY=1; break; fi
+            sleep 0.5
+          done
+          if [ "$READY" != "1" ]; then
+            echo "::error::mint-server 启动超时"
+            tail -80 /tmp/mint-server.log
+            exit 1
+          fi
+          NEED="$(printf '%s' "$NEED" | tr -cd '0-9')"
+          [ -n "$NEED" ] || NEED=20
+          [ "$NEED" -ge 1 ] || NEED=1
+          [ "$NEED" -le 50 ] || NEED=50
+          if ! curl -fsS -X POST "http://127.0.0.1:${PORT}/mint" \
+            -H "Content-Type: application/json" \
+            -H "x-mint-secret: ${MINT_SECRET}" \
+            -d "{\"need\":${NEED}}" -o /tmp/minted.json; then
+            echo "::error::铸造请求失败"
+            tail -80 /tmp/mint-server.log
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const j = JSON.parse(fs.readFileSync("/tmp/minted.json", "utf8"));
+            const toks = (j.tokens || []).map((x) => String(x || "").trim()).filter((x) => /^[0-9a-f]{100,}$/i.test(x));
+            if (!toks.length) { console.error("铸造结果没有有效 token:", JSON.stringify(j).slice(0, 300)); process.exit(1); }
+            fs.writeFileSync("/tmp/tokens-pool.json", JSON.stringify({ tokens: toks }));
+            console.log(`minted=${toks.length} len=${toks[0].length}`);
+          '
+
+      - name: 推送到 Worker KV token 池
+        env:
+          MINT_PUSH_SECRET: ${{ secrets.MINT_PUSH_SECRET }}
+          MINT_PUSH_URL: ${{ vars.MINT_PUSH_URL || 'https://kg.wdnmd.de5.net/api/mint/pool' }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 3 --retry-delay 5 --max-time 30 -X POST "$MINT_PUSH_URL" \
+            -H "Content-Type: application/json" \
+            -H "x-mint-secret: $MINT_PUSH_SECRET" \
+            --data-binary @/tmp/tokens-pool.json | tee /tmp/push-resp.json
+          echo
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("/tmp/push-resp.json", "utf8"));
+            if (!r.ok) { console.error("推送被 Worker 拒绝:", JSON.stringify(r)); process.exit(1); }
+            console.log(`✅ 已写入 KV token 池: 本次 ${r.received} 枚，池内共 ${r.total} 枚`);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+                `## checkToken 预铸完成\n\n- 本次接收: **${r.received}** 枚\n- KV 池剩余: **${r.total}** 枚\n`);
+            }
+          '

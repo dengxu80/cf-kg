@@ -5,7 +5,7 @@
 import { beijingDate } from './checkin.js';
 import { ensureCoinDay, coinQuery } from './coin.js';
 import { runTick, markManualPlan, TICK_CRON, TICK_SUBREQ_LIMIT } from './scheduler.js';
-import { warmMintEndpoint } from './mint.js';
+import { warmMintEndpoint, checkMintPushSecret, pushTokenPool } from './mint.js';
 import {
   getUsers,
   upsertUser,
@@ -91,6 +91,9 @@ export default {
         case '/api/netease/checkin':
           if (request.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
           return handleManualNetease(request, env);
+        case '/api/mint/pool':
+          if (request.method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+          return handleMintPoolPush(request, env);
         case '/probe':
           return json(await runProbe());
         default:
@@ -572,6 +575,28 @@ async function handleNeteaseDelete(request, env) {
 
   console.log(`netease account deleted: ${maskIdentifier(target.uid)}, remaining=${remaining}`);
   return json({ ok: true, remaining });
+}
+
+/* ─────────────── GitHub Actions 预铸 token 写入 ─────────────── */
+
+async function handleMintPoolPush(request, env) {
+  const auth = await checkMintPushSecret(env.KG_KV, request.headers.get('x-mint-secret'));
+  if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+  if (Number(request.headers.get('content-length') || 0) > 65536) {
+    return json({ ok: false, error: 'payload too large' }, 413);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: 'invalid json' }, 400);
+  }
+  const raw = Array.isArray(body) ? body : body?.tokens;
+  if (!Array.isArray(raw) || !raw.length) return json({ ok: false, error: 'missing tokens' }, 400);
+  const res = await pushTokenPool(env.KG_KV, raw);
+  if (!res.ok) return json(res, 400);
+  console.log(`[mint-push] received=${res.received} total=${res.total}`);
+  return json(res);
 }
 
 /* ─────────────── 手动执行（流式输出） ─────────────── */

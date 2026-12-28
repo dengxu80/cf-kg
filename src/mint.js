@@ -11,12 +11,65 @@
 
 export const MINT_ENDPOINT_KEY = 'mint_endpoint';
 export const MINT_SECRET_KEY = 'mint_secret';
+export const MINT_PUSH_SECRET_KEY = 'mint_push_secret';
 export const TOKEN_POOL_KEY = 'netease_check_tokens';
+export const TOKEN_POOL_MAX = 120;
+export const MAX_PUSH_TOKENS = 100;
 
 function normalizeTokens(j) {
   return Array.isArray(j?.tokens)
     ? [...new Set(j.tokens.map((x) => String(x || '').trim()).filter((x) => /^[0-9a-f]{100,}$/i.test(x)))]
     : [];
+}
+
+// 新 token 放最前（GitHub Actions 定时预铸后最新鲜的先用），旧的往后排，超过上限丢最旧的
+export function mergeTokenPool(existing, incoming, max = TOKEN_POOL_MAX) {
+  const seen = new Set();
+  const out = [];
+  for (const list of [incoming, existing]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const t = String(raw || '').trim();
+      if (!/^[0-9a-f]{100,}$/i.test(t) || seen.has(t)) continue;
+      seen.add(t);
+      out.push(t);
+      if (out.length >= max) return out;
+    }
+  }
+  return out;
+}
+
+function safeEqual(a, b) {
+  const x = new TextEncoder().encode(String(a || ''));
+  const y = new TextEncoder().encode(String(b || ''));
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
+  return diff === 0;
+}
+
+// GitHub Actions 预铸回调入口的鉴权：KV 未配置 mint_push_secret 时接口直接关闭
+export async function checkMintPushSecret(kv, given) {
+  const expected = String((await kv?.get?.(MINT_PUSH_SECRET_KEY)) || '').trim();
+  if (!expected) return { ok: false, status: 503, error: 'mint push disabled' };
+  if (!safeEqual(String(given || '').trim(), expected)) return { ok: false, status: 401, error: 'bad secret' };
+  return { ok: true };
+}
+
+// 写入预铸 token 池（供 Worker 的 /api/mint/pool 调用）
+export async function pushTokenPool(kv, rawTokens, { max = TOKEN_POOL_MAX } = {}) {
+  const fresh = normalizeTokens({ tokens: rawTokens }).slice(0, MAX_PUSH_TOKENS);
+  if (!fresh.length) return { ok: false, error: 'no valid tokens' };
+  let cur = [];
+  try {
+    const j = JSON.parse((await kv.get(TOKEN_POOL_KEY)) || '[]');
+    if (Array.isArray(j)) cur = j;
+  } catch {
+    /* 旧值损坏时当作空池 */
+  }
+  const merged = mergeTokenPool(cur, fresh, max);
+  await kv.put(TOKEN_POOL_KEY, JSON.stringify(merged));
+  return { ok: true, received: fresh.length, total: merged.length };
 }
 
 // 保活：免费容器（Render）空闲 15 分钟会睡眠，tick 每 5 分钟顺带探活一次

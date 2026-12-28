@@ -1,7 +1,18 @@
 // 自动补货模块离线验证
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { warmMintEndpoint, fetchFreshTokens, tryReplenishTokens, MINT_ENDPOINT_KEY, MINT_SECRET_KEY, TOKEN_POOL_KEY } from '../src/mint.js';
+import {
+  warmMintEndpoint,
+  fetchFreshTokens,
+  tryReplenishTokens,
+  mergeTokenPool,
+  pushTokenPool,
+  checkMintPushSecret,
+  MINT_ENDPOINT_KEY,
+  MINT_SECRET_KEY,
+  MINT_PUSH_SECRET_KEY,
+  TOKEN_POOL_KEY,
+} from '../src/mint.js';
 
 class MockKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)); }
@@ -87,6 +98,36 @@ test('即时铸造：未配置时跳过；配置后请求 need=1 并过滤非 he
   } finally {
     globalThis.fetch = orig;
   }
+});
+
+test('预铸池合并：新 token 排前、去重、过滤非法值、超上限丢最旧', () => {
+  const a = tok('a');
+  const b = tok('b');
+  const c = tok('c');
+  const d = tok('d');
+  assert.deepEqual(mergeTokenPool([a, b], [c, a, 'bad']), [c, a, b]);
+  assert.deepEqual(mergeTokenPool([a, b, c], [d], 3), [d, a, b]);
+  assert.deepEqual(mergeTokenPool('bad', [a]), [a]);
+});
+
+test('预铸池写入：Actions 推送后写入 KV，不覆盖已有有效池且新 token 在前', async () => {
+  const old = tok('a');
+  const fresh = tok('b');
+  const kv = new MockKV({ [TOKEN_POOL_KEY]: JSON.stringify([old]) });
+  const r = await pushTokenPool(kv, [fresh, old, 'not-hex', fresh]);
+  assert.equal(r.ok, true);
+  assert.equal(r.received, 2);
+  assert.equal(r.total, 2);
+  assert.deepEqual(JSON.parse(await kv.get(TOKEN_POOL_KEY)), [fresh, old]);
+  const r2 = await pushTokenPool(kv, ['bad']);
+  assert.equal(r2.ok, false);
+});
+
+test('预铸推送鉴权：未配置密钥关闭接口，错误密钥 401，正确密钥通过', async () => {
+  assert.equal((await checkMintPushSecret(new MockKV(), 'x')).status, 503);
+  const kv = new MockKV({ [MINT_PUSH_SECRET_KEY]: 'push-secret' });
+  assert.equal((await checkMintPushSecret(kv, 'wrong')).status, 401);
+  assert.equal((await checkMintPushSecret(kv, 'push-secret')).ok, true);
 });
 
 test('补货服务返回空/异常时不影响池', async () => {
