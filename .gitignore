@@ -39,3 +39,8 @@ kg_account.txt
 
 # 本地抓包/逆向临时产物（Cookie、APK、日志等，勿提交）
 .capture/
+
+# Java / unidbg 铸造服务构建产物
+mint-server/target/
+mint-server/*.apk
+

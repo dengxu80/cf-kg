@@ -1,7 +1,7 @@
 // 自动补货模块离线验证
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tryReplenishTokens, MINT_ENDPOINT_KEY, MINT_SECRET_KEY, TOKEN_POOL_KEY } from '../src/mint.js';
+import { fetchFreshTokens, tryReplenishTokens, MINT_ENDPOINT_KEY, MINT_SECRET_KEY, TOKEN_POOL_KEY } from '../src/mint.js';
 
 class MockKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)); }
@@ -43,6 +43,29 @@ test('自动补货：带密钥请求并合并去重写回 KV 池', async () => {
     assert.equal(req.opt.headers['x-mint-secret'], 's3cr3t');
     assert.equal(JSON.parse(req.opt.body).need, 15);
     assert.deepEqual(JSON.parse(await kv.get(TOKEN_POOL_KEY)), [old, fresh]);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+test('即时铸造：未配置时跳过；配置后请求 need=1 并过滤非 hex 值', async () => {
+  const r0 = await fetchFreshTokens(new MockKV(), 1);
+  assert.equal(r0.skipped, true);
+  const kv = new MockKV({ [MINT_ENDPOINT_KEY]: 'https://mint.example/mint', [MINT_SECRET_KEY]: 'k' });
+  const orig = globalThis.fetch;
+  let req = null;
+  globalThis.fetch = async (url, opt) => {
+    req = { url, opt };
+    return new Response(JSON.stringify({ tokens: ['not-hex', tok('c'), tok('c')] }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+  };
+  try {
+    const r = await fetchFreshTokens(kv, 1);
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.tokens, [tok('c')]);
+    assert.equal(req.opt.headers['x-mint-secret'], 'k');
+    assert.equal(JSON.parse(req.opt.body).need, 1);
   } finally {
     globalThis.fetch = orig;
   }

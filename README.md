@@ -69,7 +69,7 @@
 | 扫码客户端 | 网易云音乐 APP |
 | 账号池（KV） | `netease_users` / `netease_state` |
 | 自动执行 | 北京时间 **00:10** 起，快进模式一条广告 1 个 tick（约 19 秒） |
-| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发的 174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；Worker 可用 KV `netease_check_token`（单枚）或 `netease_check_tokens`（token 池 JSON 数组，兑换时按需弹出）注入预铸 token |
+| 已知限制 | 下单需要 App 风控 `checkToken`（易盾 WatchMan SDK 下发的 174 位 hex，一次有效），缺失返回 `407 需重新验证身份`；纯 JS 复刻 native 已被服务端风控证伪。Worker 可注入 KV `netease_check_token`（单枚）/`netease_check_tokens`（token 池），或配置 `mint_endpoint` 指向 `mint-server/`（unidbg 纯云端铸造，无需真机）实现下单前即时铸造自动续期 |
 
 ### 5. 每日金币脚本（独立，不占 CF 额度）
 
@@ -263,14 +263,31 @@ npx wrangler secret put WECOM_WEBHOOK
 
 优先级：KV `wecom_webhook` > 环境变量 `WECOM_WEBHOOK`；未配置则不推送。
 
-### 自动补 token（可选，需常在线 root 设备）
+### 自动补 token（可选）：unidbg 纯云端铸造 / root 设备补货
 
-Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；若把 `.capture/mint_server.py` 常驻在 root 手机或云手机上（对公网暴露 `/mint`），即可让 Worker 在池余量 ≤5 时自动补货：
+Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；配置 `mint_endpoint` 后，`scheduler.js` 会在下单兑换前向铸造服务 **即时请求 1 枚新鲜 checkToken**（优先，避免过期），未配置或铸造失败时回退到 KV 预铸池 `netease_check_tokens`。
+
+**方案 A（推荐，无需真机）：`mint-server/` unidbg 云端铸造**
+
+用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备，可部署在任意常在线 JVM 容器。实测铸造的 token 下单时接口由 `407 需重新验证身份` 变为 `400 云贝余额不足`，说明风控校验已通过。
+
+```bash
+# 构建（JDK 17 + Maven）并本地启动
+cd mint-server
+mvn -q -DskipTests package
+MINT_SECRET='自定义密钥' PORT=8787 java -Xmx512m -Dso=libnetmobsec-4.4.7.so -jar target/mint-server.jar
+# 或 Docker
+docker build -t kg-mint . && docker run -d -p 8787:8787 -e MINT_SECRET='自定义密钥' kg-mint
+# 本地配置 Worker（地址需公网 HTTPS 或经反代/隧道暴露）
+npx wrangler kv key put mint_endpoint 'https://你的铸造服务地址/mint' --binding KG_KV --remote
+npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
+```
+
+**方案 B（备选）：root 手机 / 云手机上的 `.capture/mint_server.py`**（Frida 调 `WatchMan.getToken(9876)` 预铸）
 
 ```bash
 # 设备上（Termux，frida-server 已启动、网易云 App 在前台）
 MINT_SECRET='自定义密钥' python mint_server.py 8080
-# 本地配置 Worker
 npx wrangler kv key put mint_endpoint 'https://你的设备地址/mint' --binding KG_KV --remote
 npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
 ```

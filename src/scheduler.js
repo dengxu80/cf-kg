@@ -56,7 +56,7 @@ import {
   userVipDetail,
 } from './kugou/endpoints.js';
 import { sendWecomMessage, formatDailyReport, formatTokenWarning } from './notify.js';
-import { tryReplenishTokens } from './mint.js';
+import { fetchFreshTokens, tryReplenishTokens } from './mint.js';
 
 /** 调度队列的 cron 表达式（需与 wrangler.jsonc 保持一致） */
 export const TICK_CRON = '1,6,11,16,21,26,31,36,41,46,51,56 * * * *';
@@ -936,6 +936,9 @@ export async function runTick(env, opts = {}) {
     if (poolBusy) return poolBusy;
     poolBusy = (async () => {
       try {
+        // 已配置铸造服务时，下单前即时铸造 1 枚新鲜 token（checkToken 有有效期，优先 JIT）
+        const fresh = await fetchFreshTokens(kv, 1);
+        if (fresh.ok && fresh.tokens.length) return fresh.tokens[0];
         const arr = JSON.parse((await kv.get('netease_check_tokens')) || '[]');
         if (!Array.isArray(arr) || !arr.length) return '';
         const tok = String(arr.shift() || '').trim();
