@@ -10,7 +10,6 @@
 //        { business:'YunBei', paymentMethod:4, digitalResources:[{business:'YunBei',quantity:1,skuID}],
 //          ext:{sceneCode:'YB00102',eSource:'core_normal',price}, from:'h5', checkToken }
 import { xeapiPostApp, XEAPI_APP_DEVICE_ID } from './xeapi.js';
-import { eapiPost } from './eapi.js';
 
 export const AD_POSITION = 400002;
 export const AD_TYPE_ID = '400002_0';
@@ -319,34 +318,55 @@ export async function claimAdRights(cookie, snap, { exposureTime, clickTime } = 
 }
 
 /**
- * 云贝下单兑换（真机抓包 + 探测确认：POST /eapi/ordering/web/digital，经典 eapi 加密）
- *   business=YunBei, paymentMethod=4,
- *   digitalResources=[{business:'YunBei',quantity:1,skuID:<home/core 商品 skuId>}],
- *   ext={sceneCode:'YB00102', eSource:<products[0].esource>, price:<当前价>}, from=h5, checkToken
- * 注意：服务端风控要求 checkToken（= App 的 checkToken / X-antiCheatToken，170~174 位 hex）；
- *       缺失返回 code=407「为保障交易安全，需重新验证您的身份信息」。
- *       实测：从 App 普通请求里抓到的 checkToken 直接可用（返回 400 业务错误而非 407），
- *       且数小时后仍有效，说明不是一次性/短时效；由调度器从 KV `netease_check_token` 注入。
+ * 云贝下单兑换（2026-12-28 真机 Frida 抓包确认：App 走的是**明文表单** POST /api/ordering/web/digital）
+ *   URL : https://interface3.music.163.com/api/ordering/web/digital
+ *   Head: X-antiCheatToken: <token>、X-MUSIC-LOC-SITE: 300_rn-cloudshell-center@index、
+ *         cm_no_encrypt_native_tag_20220105: false、Cookie、x-music-u、App UA
+ *   Body: business=YunBei&paymentMethod=4&digitalResources=[{business:'YunBei',quantity:1,skuID}]
+ *         &ext={sceneCode:'YB00102',eSource,price}&from=h5&checkToken=<同 header token>
+ * 注意：服务端风控要求 checkToken（= X-antiCheatToken，易盾 WatchMan 下发的 17x 位 hex，一次有效）；
+ *       缺失/已用返回 HTTP 200 + code=407「为保障交易安全，需重新验证您的身份信息」。
  */
 export async function exchangeListen(cookie, { skuId, price, eSource = 'core_normal', sceneCode = 'YB00102', checkToken = '' } = {}) {
   const c = normalizeXeapiCookie(cookie);
-  const r = await eapiPost('/eapi/ordering/web/digital', {
+  const tok = String(checkToken || '');
+  const mu = c.match(/(?:^|;\s*)MUSIC_U=([^;]+)/)?.[1] || '';
+  const headers = {
+    'User-Agent': 'NeteaseMusic/9.6.50.261228131914(9006050);Dalvik/2.1.0 (Linux; U; Android 12; Redmi K30 Pro Build/SKQ1.211006.001)',
+    'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+    'X-MUSIC-LOC-SITE': '300_rn-cloudshell-center@index',
+    cm_no_encrypt_native_tag_20220105: 'false',
+    Cookie: c,
+  };
+  if (mu) headers['x-music-u'] = mu;
+  if (tok) headers['X-antiCheatToken'] = tok;
+  const body = new URLSearchParams({
     business: 'YunBei',
-    paymentMethod: 4,
+    paymentMethod: '4',
     digitalResources: JSON.stringify([{ business: 'YunBei', quantity: 1, skuID: Number(skuId) }]),
     ext: JSON.stringify({ sceneCode, eSource, price: Number(price) }),
     from: 'h5',
-    checkToken: String(checkToken || ''),
-  }, c);
+    checkToken: tok,
+  }).toString();
+  const res = await fetch('https://interface3.music.163.com/api/ordering/web/digital', {
+    method: 'POST',
+    headers,
+    body,
+  });
+  const text = await res.text();
+  let r = null;
+  try { r = JSON.parse(text); } catch { r = null; }
+  if (!r) {
+    return { ok: false, code: -1, message: `HTTP ${res.status}`, orderID: null, data: null };
+  }
   return {
     ok: Number(r?.code) === 200,
     code: Number(r?.code ?? -1),
     message: String(r?.msg || r?.message || ''),
     orderID: r?.orderID ?? null,
-    data: r ?? null,
+    data: r,
   };
 }
-
 
 /**
  * 兑换中心（云贝商城）一日会员卡：搜「黑胶VIP天卡」→ 取详情 skuId / price

@@ -169,7 +169,7 @@ function makeYunbeiBackend(state) {
       state.gains += 1;
       return { code: 200, data: { gainFlag: true, showContent: '恭喜成功获取奖励～' } };
     }
-    if (pathname === '/eapi/ordering/web/digital') {
+    if (pathname === '/api/ordering/web/digital') {
       state.orders += 1;
       state.orderBodies = state.orderBodies || [];
       state.orderBodies.push(String(init.body || ''));
@@ -306,7 +306,7 @@ test('免费听歌：兑换后价格未变且余额未扣 → 判未确认', asy
   const state = { coins: 5000, price: 4500, nextPrice: 4500, adAmount: 1500, adLimit: 5, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], publicKey: await genPublicKey() };
   const base = makeYunbeiBackend(state);
   installEnv(null, async (pathname, init, u) => {
-    if (pathname === '/eapi/ordering/web/digital') return { code: 200, data: {} }; // 受理但没扣钱/没改价
+    if (pathname === '/api/ordering/web/digital') return { code: 200, data: {} }; // 受理但没扣钱/没改价
     return base(pathname, init, u);
   });
   const { makeNeteaseJob, stepNetease } = await import('../src/netease/task.js');
@@ -327,7 +327,7 @@ test('免费听歌：非会员只攒云贝不兑「免费听歌」，广告到�
   const state = { coins: 5000, price: 4500, nextPrice: 8000, adAmount: 1500, adLimit: 1, adUsed: 0, gains: 0, orders: 0, homeCalls: 0, adEvents: [], productName: '免费听歌时长24小时', eSource: 'core_normal', publicKey: await genPublicKey() };
   const base = makeYunbeiBackend(state);
   installEnv(null, async (pathname, init, u) => {
-    if (pathname === '/eapi/ordering/web/digital') throw new Error('非会员不应调用兑换接口');
+    if (pathname === '/api/ordering/web/digital') throw new Error('非会员不应调用兑换接口');
     return base(pathname, init, u);
   });
   const { makeNeteaseJob, stepNetease, isMemberExchange } = await import('../src/netease/task.js');

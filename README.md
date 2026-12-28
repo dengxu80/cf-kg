@@ -65,7 +65,7 @@
 | | 免费听歌 |
 |---|---|
 | 每天做什么 | `home/core` 读余额/商品/广告入口 → 云贝不足看「赚云贝」激励视频 → 余额 ≥ 当前价（如 4500）下单兑换 1 天 → 下一档（8000…）继续，最多 6 轮 |
-| 接口 | 全链路 XEAPI（`src/netease/xeapi.js`）：`pointmall/point/home/core`、`ad/get`、`ad/start/info/upload`、`ad/monitor/click`、`ad/monitor/incentive/video`、`ad/listening/rights/gain`；下单 `POST /eapi/ordering/web/digital` |
+| 接口 | 全链路 XEAPI（`src/netease/xeapi.js`）：`pointmall/point/home/core`、`ad/get`、`ad/start/info/upload`、`ad/monitor/click`、`ad/monitor/incentive/video`、`ad/listening/rights/gain`；下单 `POST /api/ordering/web/digital`（明文表单 + `X-antiCheatToken` 头） |
 | 扫码客户端 | 网易云音乐 APP |
 | 账号池（KV） | `netease_users` / `netease_state` |
 | 自动执行 | 北京时间 **00:10** 起，快进模式一条广告 1 个 tick（约 19 秒） |
@@ -221,7 +221,7 @@ npm run deploy
 ```text
 listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbeiAdInfo)
   → adGain(赚云贝：ad/get → start → click×2 → incentive/video → rights/gain → home/core 复核到账)
-  → exchange(余额 ≥ price：POST /eapi/ordering/web/digital → home/core 复核价格/余额)
+  → exchange(余额 ≥ price：POST /api/ordering/web/digital → home/core 复核价格/余额)
   → 下一阶段（价格变 8000…，最多 MAX_EXCHANGE_ROUNDS=6 轮）→ done
 ```
 
@@ -232,7 +232,7 @@ listen(home/core：余额 / 商品 price、skuId、eSource / 广告入口 yunbei
   3. 等 ≥9s（服务端 `clickStayTime=8`）后 `POST /xeapi/ad/monitor/click`（`action_id=10` 与 `12`，`channel=music`）；
   4. 等 ≥8s 后 `POST /xeapi/ad/monitor/incentive/video`（`stageType:2`）；
   5. `POST /xeapi/ad/listening/rights/gain`：`reqParam` 是 24 个字段的大对象（`reqUid=contextInfo.req_id`、`contextInfo`、`generalRightsInfo`、`appInfo`、`preExtraInfo`、`rightsExtJson`、`ext`、`exposureTime`/`clickTime`、`adPosition=400002`、`creativeType=2`、`rightsGainMethod=4`…），`code=200 && data.gainFlag=true` 才算成功；再查一次 `home/core` 确认余额增加。
-- **下单兑换**：`POST /eapi/ordering/web/digital`（经典 eapi 加密，不是 xeapi）：
+- **下单兑换**：`POST /api/ordering/web/digital`（**明文表单**，不是 xeapi/eapi；2026-12-28 真机 Frida 抓包确认），请求头带 `X-antiCheatToken: <token>`、`X-MUSIC-LOC-SITE: 300_rn-cloudshell-center@index`、`cm_no_encrypt_native_tag_20220105: false`，表单里再带一份同值 `checkToken`：
 
   ```text
   business=YunBei
