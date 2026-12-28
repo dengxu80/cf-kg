@@ -81,17 +81,33 @@ jobs:
           set -euo pipefail
           MINT_SECRET="$(openssl rand -hex 16)"
           PORT=18787
-          java -Xmx256m -Dso="$PWD/libnetmobsec-4.4.7.so" -jar target/mint-server.jar > /tmp/mint-server.log 2>&1 &
+          echo "--- runner info ---"
+          uname -a
+          java -XshowSettings:properties -version 2>&1 | grep -E 'os\.(name|arch)|java\.io\.tmpdir' || true
+          # unidbg 的 Unicorn JNI 库在 Linux runner 上经 NativeLoader 动态解压时加载失败（Couldn't load library unicorn_java），
+          # 这里直接把对应平台的 .so 解压到工作目录并用 java.library.path 显式提供给 System.loadLibrary
+          mkdir -p native-linux
+          unzip -o -j -q target/mint-server.jar 'natives/linux_64/libunicorn_java.so' -d native-linux
+          chmod +x native-linux/libunicorn_java.so
+          echo "--- unicorn native ---"
+          ls -l native-linux
+          ldd native-linux/libunicorn_java.so || true
+          java -Xmx256m \
+            -Djava.library.path="$PWD/native-linux" \
+            -Dorg.slf4j.simpleLogger.defaultLogLevel=debug \
+            -Dso="$PWD/libnetmobsec-4.4.7.so" \
+            -jar target/mint-server.jar > /tmp/mint-server.log 2>&1 &
           PID=$!
           trap 'kill $PID 2>/dev/null || true' EXIT
           READY=0
           for i in $(seq 1 60); do
             if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then READY=1; break; fi
+            if ! kill -0 $PID 2>/dev/null; then break; fi
             sleep 0.5
           done
           if [ "$READY" != "1" ]; then
-            echo "::error::mint-server 启动超时"
-            tail -80 /tmp/mint-server.log
+            echo "::error::mint-server 启动超时或进程已退出"
+            tail -80 /tmp/mint-server.log || true
             exit 1
           fi
           NEED="$(printf '%s' "$NEED" | tr -cd '0-9')"

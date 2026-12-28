@@ -947,7 +947,8 @@ export async function runTick(env, opts = {}) {
           const fill = await tryReplenishTokens(kv, { threshold: 5, target: 20 });
           if (fill.ok) {
             await sendWecomMessage(env, kv, `### checkToken 已自动补货\n> 新补 **${fill.added}** 枚，池内共 **${fill.total}** 枚。`);
-          } else if (!fill.skipped) {
+          } else {
+            // 预铸模式（无 mint_endpoint）或补货失败：池子见底时提醒手动/定时续 token
             await sendWecomMessage(env, kv, formatTokenWarning(arr.length));
           }
         }

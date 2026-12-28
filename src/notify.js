@@ -50,6 +50,6 @@ export function formatDailyReport(lines, date) {
 export function formatTokenWarning(remaining) {
   return [
     '### 易盾 checkToken 余量提醒',
-    `> 当前剩余 **${remaining}** 枚，请及时续 token：root 手机运行 \`python mint_token.py 30 2\`，再把 \`tokens_pool.json\` 写入 KV \`netease_check_tokens\`。`,
+    `> 当前剩余 **${remaining}** 枚。GitHub Actions：Actions → 预铸网易云 checkToken → Run workflow；root 手机：\`python mint_token.py 30 2\` 后把 \`tokens_pool.json\` 写入 KV \`netease_check_tokens\`。`,
   ].join('\n');
 }
