@@ -1,7 +1,7 @@
 // 自动补货模块离线验证
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchFreshTokens, tryReplenishTokens, MINT_ENDPOINT_KEY, MINT_SECRET_KEY, TOKEN_POOL_KEY } from '../src/mint.js';
+import { warmMintEndpoint, fetchFreshTokens, tryReplenishTokens, MINT_ENDPOINT_KEY, MINT_SECRET_KEY, TOKEN_POOL_KEY } from '../src/mint.js';
 
 class MockKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)); }
@@ -43,6 +43,24 @@ test('自动补货：带密钥请求并合并去重写回 KV 池', async () => {
     assert.equal(req.opt.headers['x-mint-secret'], 's3cr3t');
     assert.equal(JSON.parse(req.opt.body).need, 15);
     assert.deepEqual(JSON.parse(await kv.get(TOKEN_POOL_KEY)), [old, fresh]);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});
+
+test('保活探活：未配置时跳过；配置后 GET /health', async () => {
+  assert.equal(await warmMintEndpoint(new MockKV()), false);
+  const kv = new MockKV({ [MINT_ENDPOINT_KEY]: 'https://mint.example/mint' });
+  const orig = globalThis.fetch;
+  let req = null;
+  globalThis.fetch = async (url, opt) => {
+    req = { url, opt };
+    return new Response('{"ok":true}', { status: 200 });
+  };
+  try {
+    assert.equal(await warmMintEndpoint(kv), true);
+    assert.equal(req.url, 'https://mint.example/health');
+    assert.equal(req.opt.method, 'GET');
   } finally {
     globalThis.fetch = orig;
   }

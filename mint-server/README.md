@@ -13,27 +13,45 @@
 
 ## 构建与运行
 
-依赖 JDK 17、Maven（或直接使用仓库外构建好的 `target/mint-server.jar`）。
+依赖 JDK 17、Maven（或直接用 Docker 多阶段构建，无需本机安装 JDK/Maven）。
 
 ```bash
 cd mint-server
 mvn -q -DskipTests package
 
-# 本地跑（Windows 下 so 参数必须为绝对路径）
+# 本地跑（Windows 下 so 参数必须为绝对路径；512MB 机器建议 -Xmx256m）
 MINT_SECRET='自定义密钥' PORT=8787 \
-  java -Xmx512m -Dso=/abs/path/to/libnetmobsec-4.4.7.so -jar target/mint-server.jar
+  java -Xmx256m -Dso=/abs/path/to/libnetmobsec-4.4.7.so -jar target/mint-server.jar
 ```
 
-Linux 容器（无需 Android SDK / root）：
+Linux 容器（无需 Android SDK / root；Dockerfile 内置 Maven 构建）：
 
 ```bash
 docker build -t kg-mint .
 docker run -d --name kg-mint -p 8787:8787 -e MINT_SECRET='自定义密钥' kg-mint
 ```
 
-> 服务需以 HTTPS 暴露给 Cloudflare Worker（可用 Nginx/Caddy 反代或 Cloudflare Tunnel）。
-> `libnetmobsec-4.4.7.so` 随仓库提供，用于本地实验环境；体积很小（约 1.1 MB）。
-> `mobsec_min.apk`（仅需 `classes7.dex`）为可选，缺失时 unidbg 仍可仅加载 so 运行；如有可放在同目录并通过 `-Dapk=mobsec_min.apk` 传入。
+## 免费部署到 Render（无需服务器 / 信用卡）
+
+仓库根目录已带 `render.yaml`：
+
+1. Fork 本仓库到 GitHub；
+2. Render 控制台 → **New → Blueprint** → 连接仓库，自动创建 `kg-mint`（Docker，rootDir `mint-server`，plan free）；
+   或手动新建 **Web Service**：Root Directory=`mint-server`，Runtime=Docker，Instance Type=Free；
+3. 填环境变量 `MINT_SECRET=<自定义密钥>`，部署完成后拿到 `https://xxx.onrender.com`；
+4. Worker 侧配置：
+
+```bash
+npx wrangler kv key put mint_endpoint 'https://xxx.onrender.com/mint' --binding KG_KV --remote
+npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
+```
+
+限制与对策：
+- Render Free 为 512MB 内存 / 0.1 CPU / 750 小时/月，本服务 `-Xmx256m` 实测 RSS 约 130MB，可运行；
+- 空闲 15 分钟睡眠、冷启动约 1 分钟：Worker tick 每 5 分钟会 GET `/health` 保活；即使睡眠，Worker 的铸造请求也设置了 60s 超时，失败时回退 KV token 池；
+- 其他平台对比见根目录 `README.md`「自动补 token」小节。
+
+> `libnetmobsec-4.4.7.so` 随仓库提供，体积约 1.1 MB；`mobsec_min.apk` 为可选（缺失时 unidbg 仅加载 so 即可运行）。
 
 ## 接口
 
@@ -68,5 +86,5 @@ npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
 | 空 checkToken 下单 | `{"code":407,"msg":"为保障交易安全，需重新验证您的身份信息"}` |
 | unidbg 铸造 token 下单（余额不足账号 1414155062） | `{"code":400,"msg":"云贝余额不足"}`（风控已通过） |
 | 同一 token 立即重放 | `{"code":407}`（一次性，符合预期） |
-| 铸造耗时 | 首次 ~1.0 s，后续 ~80 ms/批（2/5/15 枚） |
+| 铸造耗时 | 首次 ~1.0 s，后续 ~80 ms/批（2/5/15 枚）；`-Xmx256m` 下 RSS 约 130MB |
 | 安全校验 | 错误 secret 返回 `401 {"error":"bad secret"}` |

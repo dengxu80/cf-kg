@@ -61,7 +61,7 @@ public class MintServer {
     static String stateDt = "";
 
     static void initNative() throws Exception {
-        File apk = new File(System.getProperty("apk", "mobsec_min.apk"));
+        File apk = new File(System.getProperty("apk", ""));
         File so = new File(System.getProperty("so", "libnetmobsec-4.4.7.so"));
         if (!so.exists()) so = new File("C:/Users/User/AppData/Local/Temp/opencode/libnetmobsec-4.4.7.so");
         emulator = AndroidEmulatorBuilder.for64Bit().setProcessName("com.netease.cloudmusic").build();

@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: kg-mint
+    runtime: docker
+    rootDir: mint-server
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MINT_SECRET
+        sync: false

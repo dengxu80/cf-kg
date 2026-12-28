@@ -19,6 +19,21 @@ function normalizeTokens(j) {
     : [];
 }
 
+// 保活：免费容器（Render）空闲 15 分钟会睡眠，tick 每 5 分钟顺带探活一次
+export async function warmMintEndpoint(kv) {
+  const endpoint = String((await kv?.get?.(MINT_ENDPOINT_KEY)) || '').trim();
+  if (!endpoint) return false;
+  try {
+    const u = new URL(endpoint);
+    u.pathname = u.pathname.replace(/\/mint\/?$/i, '/health') || '/health';
+    u.search = '';
+    const res = await fetch(u.toString(), { method: 'GET', signal: AbortSignal.timeout(10000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 // 向铸造服务请求 need 枚新鲜 token（不写 KV，调用方自行决定用途）
 export async function fetchFreshTokens(kv, need = 1) {
   const endpoint = String((await kv?.get?.(MINT_ENDPOINT_KEY)) || '').trim();
@@ -32,7 +47,7 @@ export async function fetchFreshTokens(kv, need = 1) {
         ...(secret ? { 'x-mint-secret': secret } : {}),
       },
       body: JSON.stringify({ need: Math.max(1, Math.min(50, Number(need) || 1)) }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) return { ok: false, status: res.status, tokens: [] };
     const j = await res.json().catch(() => null);
@@ -56,7 +71,7 @@ export async function tryReplenishTokens(kv, { threshold = 5, target = 20 } = {}
         ...(secret ? { 'x-mint-secret': secret } : {}),
       },
       body: JSON.stringify({ need: Math.max(0, target - threshold) }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(60000),
     });
     if (!res.ok) return { ok: false, status: res.status };
     const j = await res.json().catch(() => null);

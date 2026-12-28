@@ -5,6 +5,7 @@
 import { beijingDate } from './checkin.js';
 import { ensureCoinDay, coinQuery } from './coin.js';
 import { runTick, markManualPlan, TICK_CRON, TICK_SUBREQ_LIMIT } from './scheduler.js';
+import { warmMintEndpoint } from './mint.js';
 import {
   getUsers,
   upsertUser,
@@ -38,7 +39,11 @@ export default {
    */
   async scheduled(event, env, ctx) {
     const cron = event.cron;
-    if (cron === CRON_TICK) return ctx.waitUntil(runTick(env));
+    if (cron === CRON_TICK) {
+      // 配置了 mint_endpoint 时顺带探活，避免免费容器（Render 15 分钟空闲睡眠）冷启动
+      ctx.waitUntil(warmMintEndpoint(env.KG_KV).catch(() => false));
+      return ctx.waitUntil(runTick(env));
+    }
     console.warn(`[cron] unknown expression ignored: ${cron}`);
   },
 

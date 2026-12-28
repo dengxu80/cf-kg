@@ -267,9 +267,32 @@ npx wrangler secret put WECOM_WEBHOOK
 
 Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；配置 `mint_endpoint` 后，`scheduler.js` 会在下单兑换前向铸造服务 **即时请求 1 枚新鲜 checkToken**（优先，避免过期），未配置或铸造失败时回退到 KV 预铸池 `netease_check_tokens`。
 
-**方案 A（推荐，无需真机）：`mint-server/` unidbg 云端铸造**
+**方案 A（推荐，无需真机/服务器）：`mint-server/` unidbg 云端铸造 + 免费容器**
 
-用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备，可部署在任意常在线 JVM 容器。实测铸造的 token 下单时接口由 `407 需重新验证身份` 变为 `400 云贝余额不足`，说明风控校验已通过。
+用 `unidbg` 直接模拟执行 `libnetmobsec-4.4.7.so` 的 JNI 入口（`w238jfd9349jdj394` 生成 `/v2/m/d` 请求体 → 服务端下发 `dt` → SDK `q.b` 编码 `{r:5,d:dt,b:seed}` 得到 170 位 hex checkToken），不依赖 root 手机、Frida 或 Android 设备。Cloudflare Workers 是 V8 隔离环境无法直接跑 JVM/native，但可把 `mint-server` 免费部署在 **Render**（Docker 免费 Web Service：512MB 内存 / 0.1 CPU / 750 小时/月，无需信用卡，15 分钟无请求会睡眠，冷启动约 1 分钟）：
+
+1. Fork 本仓库到 GitHub；
+2. Render 控制台 → **New → Blueprint** → 选择本仓库（自动读取根目录 `render.yaml`，`rootDir: mint-server`）；或手动 **New → Web Service** → 选仓库 → Root Directory 填 `mint-server` → Runtime 选 Docker → Instance Type 选 Free；
+3. 环境变量 `MINT_SECRET` 填自定义密钥，等待构建完成，得到 `https://xxx.onrender.com`；
+4. 写入 KV：
+
+```bash
+npx wrangler kv key put mint_endpoint 'https://xxx.onrender.com/mint' --binding KG_KV --remote
+npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
+```
+
+Worker 的 tick 每 5 分钟顺带 GET `/health` 保活（避免 Render 15 分钟空闲睡眠导致兑换时冷启动；750h/月够单实例 24×7，约 744h）。若不想保活也可删掉 `src/index.js` 里的 `warmMintEndpoint` 调用，靠 60 秒超时兜底冷启动。
+
+其他免费/低成本容器选择：
+- **Koyeb**：1 个免费 Web Service，512MB / 0.1 vCPU，闲置 1 小时缩容；需绑卡（$29 预授权占位）。
+- **Northflank Sandbox**：2 个免费 Service，$20/月资源额度，不休眠；需绑卡。
+- **Google Cloud Run**：每月有免费额度，按请求唤醒；需开通 Cloud Billing（绑卡）。
+- **Cloudflare Containers**：与 Worker 同平台，但**需要 Workers Paid（$5/月最低）**，无免费容器额度；免费版 Worker 不能跑 JVM。
+- **Oracle Cloud Always Free ARM VM**：永久免费 4 核 24GB 虚拟机（实际是服务器，需绑卡且可能抢不到库存）。
+- **Back4App Containers**：免费 256MB 内存，对本服务可能偏紧（实测 RSS 约 130MB，但 Maven 构建/峰值有风险）。
+- **Hugging Face Spaces**：2026 年起新免费账号 Docker Space 可能需 PRO（$9/月），不推荐作为免费首选。
+
+实测铸造的 token 下单时接口由 `407 需重新验证身份` 变为 `400 云贝余额不足`，说明风控校验已通过；`-Xmx256m` 本机实测可用（RSS 约 130MB）。
 
 ```bash
 # 构建（JDK 17 + Maven）并本地启动
