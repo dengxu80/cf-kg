@@ -31,6 +31,12 @@ docker build -t kg-mint .
 docker run -d --name kg-mint -p 8787:8787 -e MINT_SECRET='自定义密钥' kg-mint
 ```
 
+## GitHub Actions 定时预铸（当前推荐，零服务器免卡）
+
+根目录 `.github/workflows/mint-tokens.yml` 在 `windows-latest` runner 上执行 `mvn -q -B -DskipTests package` 并启动本服务，`POST /mint` 取一批 token 后推送到 Worker 的 `POST /api/mint/pool` 写入 KV `netease_check_tokens`。需要仓库 Secret `MINT_PUSH_SECRET`（与 KV `mint_push_secret` 相同）与可选 Variable `MINT_PUSH_URL`。已实测：Actions 一次铸造 20 枚（170 位 hex），推送后 KV 池 40 枚，新 token 排在最前且下单接口返回 `400 云贝余额不足`（风控通过）。
+
+> 注：`unicorn:1.0.15` 的 `natives/linux_64/libunicorn_java.so` 在本机/runner 上 dlopen 报 `undefined symbol: helper_div_i32`，Linux runner 不可用；Windows runner 的 `natives/windows_64/unicorn_java.dll` 正常。这也是本机 Windows 下 `-Dso=...` 需用绝对路径之外唯一需要的平台注意事项。
+
 ## 免费部署到 Render（无需服务器；实测创建时需绑卡做 $1 预授权验证）
 
 仓库根目录已带 `render.yaml`：
