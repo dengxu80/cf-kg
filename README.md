@@ -263,6 +263,20 @@ npx wrangler secret put WECOM_WEBHOOK
 
 优先级：KV `wecom_webhook` > 环境变量 `WECOM_WEBHOOK`；未配置则不推送。
 
+### 自动补 token（可选，需常在线 root 设备）
+
+Worker 是 V8 隔离环境，无法直接运行 Frida / 访问 Android 设备；若把 `.capture/mint_server.py` 常驻在 root 手机或云手机上（对公网暴露 `/mint`），即可让 Worker 在池余量 ≤5 时自动补货：
+
+```bash
+# 设备上（Termux，frida-server 已启动、网易云 App 在前台）
+MINT_SECRET='自定义密钥' python mint_server.py 8080
+# 本地配置 Worker
+npx wrangler kv key put mint_endpoint 'https://你的设备地址/mint' --binding KG_KV --remote
+npx wrangler kv key put mint_secret '自定义密钥' --binding KG_KV --remote
+```
+
+未配置 `mint_endpoint` 时只发企业微信续 token 提醒，不影响现有流程。
+
 ---
 
 ## 五、每日金币脚本（Actions / 本地 / 青龙）
