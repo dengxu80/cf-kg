@@ -56,6 +56,7 @@ import {
   userVipDetail,
 } from './kugou/endpoints.js';
 import { sendWecomMessage, formatDailyReport, formatTokenWarning } from './notify.js';
+import { tryReplenishTokens } from './mint.js';
 
 /** 调度队列的 cron 表达式（需与 wrangler.jsonc 保持一致） */
 export const TICK_CRON = '1,6,11,16,21,26,31,36,41,46,51,56 * * * *';
@@ -940,7 +941,12 @@ export async function runTick(env, opts = {}) {
         const tok = String(arr.shift() || '').trim();
         await kv.put('netease_check_tokens', JSON.stringify(arr));
         if (tok && (arr.length === 5 || arr.length === 0)) {
-          await sendWecomMessage(env, kv, formatTokenWarning(arr.length));
+          const fill = await tryReplenishTokens(kv, { threshold: 5, target: 20 });
+          if (fill.ok) {
+            await sendWecomMessage(env, kv, `### checkToken 已自动补货\n> 新补 **${fill.added}** 枚，池内共 **${fill.total}** 枚。`);
+          } else if (!fill.skipped) {
+            await sendWecomMessage(env, kv, formatTokenWarning(arr.length));
+          }
         }
         return tok;
       } catch {
