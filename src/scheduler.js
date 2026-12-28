@@ -927,12 +927,29 @@ export async function runTick(env, opts = {}) {
     }
     return neteaseCheckToken;
   }
+  // 预铸 token 池：KV netease_check_tokens 为 JSON 数组，按需弹出一枚（一次有效）
+  let poolBusy = null;
+  async function takePoolCheckToken() {
+    if (poolBusy) return poolBusy;
+    poolBusy = (async () => {
+      try {
+        const arr = JSON.parse((await kv.get('netease_check_tokens')) || '[]');
+        if (!Array.isArray(arr) || !arr.length) return '';
+        const tok = String(arr.shift() || '').trim();
+        await kv.put('netease_check_tokens', JSON.stringify(arr));
+        return tok;
+      } catch {
+        return '';
+      }
+    })();
+    try { return await poolBusy; } finally { poolBusy = null; }
+  }
   async function neteaseUserOf(uid) {
     const list = await neteaseUsersOf();
     const u = list.find((x) => String(x.uid) === String(uid)) || null;
     if (!u) return null;
     const token = await neteaseCheckTokenOf();
-    return token ? { ...u, checkToken: token } : u;
+    return { ...u, checkToken: token, takeCheckToken: takePoolCheckToken };
   }
 
   // 当前「酷狗音乐」账号池：优先 std，空时回退 concept

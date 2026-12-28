@@ -506,11 +506,14 @@ export async function stepNetease(job, user, budget) {
       }
       if (!isMall && D.skuId == null) return stopExchange('未兑换：缺少商品 skuId');
       budget.take();
+      const tok = user.checkToken
+        ? user.checkToken
+        : (typeof user.takeCheckToken === 'function' ? await user.takeCheckToken() : '');
       let r;
       try {
         r = isMall
-          ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102', checkToken: user.checkToken || '' })
-          : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal', checkToken: user.checkToken || '' });
+          ? await exchangeListen(user.cookie, { skuId: D.mall.skuId, price: cost, eSource: 'core_normal', sceneCode: 'YB00102', checkToken: tok })
+          : await exchangeListen(user.cookie, { skuId: D.skuId, price: cost, eSource: D.eSource || 'core_normal', checkToken: tok });
       } catch (e) {
         warn(`兑换请求异常: ${e?.message || e}`);
         return stopExchange('兑换请求异常');
