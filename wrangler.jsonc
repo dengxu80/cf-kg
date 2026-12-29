@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "kgcheckin",
+  "name": "cf-kg",
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   // 不再需要 nodejs_compat：crypto 已改为纯 JS + WebCrypto（见 src/kugou/crypto.js），
